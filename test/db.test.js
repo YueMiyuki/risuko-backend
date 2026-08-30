@@ -175,7 +175,7 @@ test("cleanupExpired batches all deletes into one round trip", async () => {
 });
 
 test("generateDeviceCode produces unambiguous fixed-length codes", () => {
-	const code = generateDeviceCode(8);
+	const code = generateDeviceCode();
 	assert.equal(code.length, 8);
 	// Crockford base32 alphabet excludes I, L, O, U and lowercase.
 	assert.match(code, /^[0-9A-HJKMNP-TV-Z]{8}$/);

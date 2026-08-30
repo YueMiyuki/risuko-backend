@@ -80,7 +80,6 @@ export function generateToken(): string {
 	return generateRandomHexToken(32);
 }
 
-// Crockford base32 (no I, L, O, U) — unambiguous for typing/reading aloud.
 const DEVICE_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const SHARE_DEVICE_CODE_RE = /^[0-9A-HJKMNP-TV-Z]{8}$/;
 
@@ -93,8 +92,8 @@ function shareLookupKey(key: string): { byCode: boolean; value: string } {
 	return { byCode: false, value: trimmed };
 }
 
-export function generateDeviceCode(length = 8): string {
-	const bytes = generateRandomBytes(length);
+export function generateDeviceCode(): string {
+	const bytes = generateRandomBytes(8);
 	let code = "";
 	for (const byte of bytes) {
 		code += DEVICE_CODE_ALPHABET[byte % DEVICE_CODE_ALPHABET.length];
@@ -121,12 +120,11 @@ export async function createMagicLinkToken(
 	params: {
 		email: string;
 		code: string;
-		magicToken?: string;
 		expiresAt: number;
 	},
 ): Promise<{ magicToken: string }> {
 	const id = generateId();
-	const magicToken = params.magicToken ?? generateToken();
+	const magicToken = generateToken();
 	await db
 		.prepare(
 			"INSERT INTO magic_link_tokens (id, email, code, magic_token, expires_at) VALUES (?, ?, ?, ?, ?)",
@@ -223,7 +221,6 @@ export async function createShareSession(
 	const fileMeta = params.fileMeta ?? null;
 	const userId = params.userId ?? null;
 
-	// Retry on the device-code collision
 	for (let attempt = 0; attempt < 5; attempt += 1) {
 		const deviceCode = generateDeviceCode();
 		try {
@@ -293,8 +290,6 @@ export async function resolveShareSessionById(
 	const now = unixNowSeconds();
 	const lookup = shareLookupKey(id);
 
-	// A non-owner resolving the code claims the session: consume it so the
-	// code is single-use. The owner falls through to a plain read.
 	const sendPickup = await db
 		.prepare(
 			lookup.byCode
@@ -314,13 +309,6 @@ export async function resolveShareSessionById(
 	}
 
 	return getShareSessionById(db, id);
-}
-
-export async function deleteShareSession(
-	db: D1Database,
-	id: string,
-): Promise<void> {
-	await db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(id).run();
 }
 
 export async function getUserByEmail(
@@ -410,11 +398,10 @@ export async function createUser(
 export async function createSession(
 	db: D1Database,
 	userId: string,
-	expiresInSeconds: number = 30 * 24 * 60 * 60,
 ): Promise<SessionRow> {
 	const token = generateToken();
 	const createdAt = unixNowSeconds();
-	const expiresAt = createdAt + expiresInSeconds;
+	const expiresAt = createdAt + 30 * 24 * 60 * 60;
 	await db
 		.prepare(
 			"INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",

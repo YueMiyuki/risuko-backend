@@ -1,13 +1,3 @@
-import type { SendEmail } from "@cloudflare/workers-types";
-
-interface SendEmailParams {
-	emailBinding: SendEmail;
-	to: string;
-	from: string;
-	subject: string;
-	html: string;
-}
-
 interface EmailCopy {
 	subject: string;
 	greeting: string;
@@ -47,28 +37,6 @@ function getEmailCopy(locale?: string): EmailCopy {
 	return (
 		emailCopy[locale] || emailCopy[locale.split("-")[0]] || emailCopy.default
 	);
-}
-
-export async function sendEmail({
-	emailBinding,
-	to,
-	from,
-	subject,
-	html,
-}: SendEmailParams): Promise<{ messageId?: string }> {
-	try {
-		const response = await emailBinding.send({
-			to,
-			from: { email: from, name: "Risuko Sync" },
-			subject,
-			html,
-			text: subject,
-		});
-		return { messageId: response.messageId };
-	} catch (err) {
-		console.error("[Risuko] sendEmail failed:", err);
-		throw err;
-	}
 }
 
 export function buildMagicLinkEmail(

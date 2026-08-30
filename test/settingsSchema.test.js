@@ -18,6 +18,51 @@ test("accepts a valid download category payload", () => {
 	);
 });
 
+test("accepts the nested HTTP and P2P proxy preference used by the desktop client", () => {
+	assert.equal(
+		validateSettingsWrite("network", {
+			proxy: {
+				http: {
+					enable: true,
+					server: "http://127.0.0.1:8080",
+					bypass: "localhost,127.0.0.1",
+					scope: ["download", "update-app", "update-trackers"],
+				},
+				p2p: {
+					enable: true,
+					server: "socks5h://127.0.0.1:1080",
+					bypass: "localhost",
+					udp: {
+						server: "socks5h://127.0.0.1:1081",
+						bypass: "10.0.0.0/8",
+					},
+				},
+			},
+			"all-proxy": "http://127.0.0.1:8080",
+			"no-proxy": "localhost,127.0.0.1",
+			"p2p-proxy": "socks5h://127.0.0.1:1080",
+			"p2p-no-proxy": "localhost",
+			"p2p-udp-proxy": "socks5h://127.0.0.1:1081",
+			"p2p-udp-no-proxy": "10.0.0.0/8",
+		}),
+		null,
+	);
+});
+
+test("accepts the structured proxy preference used by the desktop client", () => {
+	assert.equal(
+		validateSettingsWrite("network", {
+			proxy: {
+				enable: true,
+				server: "http://127.0.0.1:8080",
+				bypass: "localhost,127.0.0.1",
+				scope: ["download", "tracker"],
+			},
+		}),
+		null,
+	);
+});
+
 test("accepts an empty data object", () => {
 	assert.equal(validateSettingsWrite("appearance", {}), null);
 });
@@ -76,6 +121,73 @@ test("scalar options accept the string forms the app emits", () => {
 	);
 });
 
+test("bittorrent accepts synced BEP feature toggles", () => {
+	assert.equal(
+		validateSettingsWrite("bittorrent", {
+			"bt-exclude-tracker": "udp://bad.example/announce",
+			"enable-dht": true,
+			"enable-dht6": false,
+			"enable-peer-exchange": true,
+			"dht-listen-port": 26701,
+		}),
+		null,
+	);
+});
+
+test("usenet accepts non-secret provider metadata and archive defaults", () => {
+	assert.equal(
+		validateSettingsWrite("usenet", {
+			"usenet-profiles": [
+				{
+					id: "provider-main",
+					name: "Main",
+					host: "news.example.com",
+					port: 563,
+					securityMode: "implicit-tls",
+					enabled: true,
+					priority: 0,
+					maxConnections: 8,
+					allowPlain: false,
+				},
+			],
+			"usenet-archive-limits": {
+				maxEntries: 500000,
+				maxExpandedBytes: 2147483648,
+			},
+			"usenet-cleanup-mode": "keep-all",
+		}),
+		null,
+	);
+	assert.match(
+		validateSettingsWrite("usenet", {
+			"usenet-profiles": [{ id: "provider-main", password: "must-not-sync" }],
+		}),
+		/invalid value type/,
+	);
+});
+
+test("accepts all newly synced protocol preference keys", () => {
+	assert.equal(
+		validateSettingsWrite("ports", {
+			"ed2k-enable-kad": false,
+			"ed2k-kad-port": 4672,
+		}),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("usenet", { "nzb-body-timeout": 30 }),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("engine", {
+			"pbh-enable": true,
+			"pbh-listen-port": 16801,
+			"pbh-rpc-secret": "token",
+		}),
+		null,
+	);
+});
+
 test("proxy object rejects unknown fields and bad shapes", () => {
 	assert.equal(
 		validateSettingsWrite("network", {
@@ -93,6 +205,15 @@ test("proxy object rejects unknown fields and bad shapes", () => {
 	);
 	assert.match(
 		validateSettingsWrite("network", { proxy: "not-an-object" }),
+		/invalid value type/,
+	);
+	assert.match(
+		validateSettingsWrite("network", {
+			proxy: {
+				http: { enable: true, server: "http://127.0.0.1:8080" },
+				p2p: { enable: true, extra: "nope" },
+			},
+		}),
 		/invalid value type/,
 	);
 });

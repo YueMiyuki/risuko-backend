@@ -1,9 +1,5 @@
 const CACHE_URL_BASE = "https://risuko-sync.internal/cache/";
 
-/**
- * Returns true if the key is still in cooldown (i.e. was seen recently).
- * If not in cooldown, marks it as seen for `ttlSeconds`.
- */
 export async function checkCooldown(
 	key: string,
 	ttlSeconds: number,
@@ -14,10 +10,9 @@ export async function checkCooldown(
 
 	const cached = await cache.match(cacheKey);
 	if (cached) {
-		return true; // still in cooldown
+		return true;
 	}
 
-	// Set cooldown marker with TTL via s-maxage (what the CDN cache respects)
 	const response = new Response("1", {
 		headers: {
 			"Cache-Control": `s-maxage=${ttlSeconds}`,

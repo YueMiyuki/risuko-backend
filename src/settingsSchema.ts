@@ -73,12 +73,38 @@ const arrayOf =
 	(v) =>
 		Array.isArray(v) && v.length <= maxItems && v.every(item);
 
-const proxy = shape({
+const proxyHttpProfile = shape({
 	enable: bool,
 	server: str(2048),
 	bypass: str(4096),
 	scope: strArr(8, 32),
 });
+
+const proxyP2pUdp = shape({
+	server: str(2048),
+	bypass: str(4096),
+});
+
+const proxyP2pProfile = shape({
+	enable: bool,
+	server: str(2048),
+	bypass: str(4096),
+	udp: proxyP2pUdp,
+});
+
+const nestedProxy = shape({
+	http: proxyHttpProfile,
+	p2p: proxyP2pProfile,
+});
+
+const legacyProxy = shape({
+	enable: bool,
+	server: str(2048),
+	bypass: str(4096),
+	scope: strArr(8, 32),
+});
+
+const proxy: Validator = (v) => nestedProxy(v) || legacyProxy(v);
 
 const taskRoutingRule = shape({
 	id: str(64),
@@ -99,6 +125,30 @@ const savedCredential: Validator = (v) => {
 	);
 };
 
+const usenetProfile: Validator = shape({
+	id: str(64),
+	name: str(256),
+	host: str(2048),
+	port: scalar(16),
+	securityMode: str(16),
+	enabled: bool,
+	priority: scalar(16),
+	maxConnections: scalar(16),
+	allowPlain: bool,
+	deletedAt: scalar(32),
+	updatedAt: scalar(32),
+});
+
+const usenetArchiveLimits: Validator = shape({
+	maxEntries: scalar(32),
+	maxExpandedBytes: scalar(32),
+	maxEntryBytes: scalar(32),
+	maxNestingDepth: scalar(16),
+	maxCompressionRatio: scalar(32),
+	freeSpaceReserveBytes: scalar(32),
+	maxActiveSeconds: scalar(32),
+});
+
 export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 	appearance: {
 		theme: str(32),
@@ -116,6 +166,11 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 	network: {
 		proxy,
 		"all-proxy": str(2048),
+		"no-proxy": str(4096),
+		"p2p-proxy": str(2048),
+		"p2p-no-proxy": str(4096),
+		"p2p-udp-proxy": str(2048),
+		"p2p-udp-no-proxy": str(4096),
 		cookie: str(16384),
 	},
 	tracker: {
@@ -215,6 +270,9 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"engine-overrides": flatRecord(64, 64, 2048),
 		"rpc-listen-port": scalar(32),
 		"rpc-secret": str(512),
+		"pbh-enable": bool,
+		"pbh-listen-port": scalar(32),
+		"pbh-rpc-secret": str(512),
 	},
 	dns: {
 		"doh-enable": bool,
@@ -254,6 +312,8 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 	ports: {
 		"listen-port": scalar(32),
 		"ed2k-port": scalar(32),
+		"ed2k-enable-kad": bool,
+		"ed2k-kad-port": scalar(32),
 	},
 	ftp: {
 		"ftp-passwd": str(512),
@@ -262,6 +322,13 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"sftp-private-key": str(32768),
 		"sftp-private-key-passphrase": str(512),
 		"sftp-user": str(256),
+	},
+	usenet: {
+		"usenet-profiles": arrayOf(128, usenetProfile),
+		"usenet-archive-limits": usenetArchiveLimits,
+		"usenet-cleanup-mode": str(32),
+		"usenet-limits-adjusted": bool,
+		"nzb-body-timeout": scalar(32),
 	},
 	"g2-gnutella": {
 		"gnutella-cache": str(4096),
@@ -275,9 +342,6 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 	},
 };
 
-// Catch-all category: accepts any key (size/shape-bounded) so newly added
-// client settings sync without a schema edit here. Values are capped, not
-// key-checked — a sensitive new setting should get its own named category.
 export const MISC_CATEGORY = "misc";
 
 const miscValue: Validator = (v) =>

@@ -12,7 +12,6 @@ import {
 	createUser,
 	deleteSession,
 	deleteSettings,
-	deleteShareSession,
 	generateOTP,
 	getOrCreateUserByEmail,
 	getSettings,
@@ -25,7 +24,7 @@ import {
 	type UserRow,
 	upsertSettings,
 } from "./db";
-import { buildMagicLinkEmail, sendEmail } from "./email";
+import { buildMagicLinkEmail } from "./email";
 import {
 	buildGithubAuthURL,
 	exchangeGithubCode,
@@ -57,7 +56,6 @@ const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
 app.use("*", cors());
 
-// Global rate limiter
 app.use("*", async (c, next) => {
 	if (c.env.DISABLE_RATE_LIMIT) {
 		return await next();
@@ -133,12 +131,12 @@ app.post("/auth/magic-link", async (c) => {
 
 	const { subject, html } = buildMagicLinkEmail(code, magicLinkUrl, locale);
 	try {
-		await sendEmail({
-			emailBinding: c.env.EMAIL,
+		await c.env.EMAIL.send({
 			to: email,
-			from: c.env.EMAIL_FROM,
+			from: { email: c.env.EMAIL_FROM, name: "Risuko Sync" },
 			subject,
 			html,
+			text: subject,
 		});
 	} catch (err) {
 		const message = err instanceof Error ? err.message : "Unknown email error";
@@ -162,7 +160,6 @@ app.post("/auth/verify-otp", async (c) => {
 
 	const normalizedEmail = email.toLowerCase();
 
-	// 10s per email
 	if (!c.env.DISABLE_RATE_LIMIT) {
 		const inCooldown = await checkCooldown(`verify:${normalizedEmail}`, 10);
 		if (inCooldown) {
@@ -172,7 +169,6 @@ app.post("/auth/verify-otp", async (c) => {
 			);
 		}
 
-		// Rate limit
 		const { success: verifyOk } = await c.env.VERIFY_LIMITER.limit({
 			key: normalizedEmail,
 		});
@@ -363,7 +359,6 @@ app.get("/settings", authMiddleware, async (c) => {
 	return c.json({ settings: result, timestamps });
 });
 
-// Hard cap on a single settings write
 const MAX_SETTINGS_BODY_BYTES = 1024 * 1024;
 
 app.put("/settings", authMiddleware, async (c) => {
@@ -428,7 +423,7 @@ app.delete("/settings", authMiddleware, async (c) => {
 	return c.json({ success: true });
 });
 
-const SHARE_TTL_SECONDS = 60 * 60; // 1 hour
+const SHARE_TTL_SECONDS = 60 * 60;
 const MAX_SHARE_FILES = 256;
 
 type ShareContext = Context<{ Bindings: Env; Variables: Vars }>;
@@ -564,7 +559,9 @@ app.delete("/share/:id", authMiddleware, async (c) => {
 	if (session?.user_id && session.user_id !== userId) {
 		return c.json({ error: "Not authorized to revoke this share" }, 403);
 	}
-	await deleteShareSession(c.env.DB, id);
+	await c.env.DB.prepare("DELETE FROM share_sessions WHERE id = ?")
+		.bind(id)
+		.run();
 	return c.json({ success: true });
 });
 
