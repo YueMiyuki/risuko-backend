@@ -209,7 +209,6 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"max-worker-retries": scalar(32),
 		"netrc-path": str(1024),
 		"no-netrc": bool,
-		"no-proxy": str(4096),
 		out: str(1024),
 		referer: str(4096),
 		"remote-time": bool,

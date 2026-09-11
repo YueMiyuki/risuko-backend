@@ -87,6 +87,10 @@ test("rejects keys outside the category whitelist", () => {
 		/not allowed/,
 	);
 	assert.match(
+		validateSettingsWrite("download", { "no-proxy": "localhost" }),
+		/not allowed/,
+	);
+	assert.match(
 		validateSettingsWrite("appearance", { dir: "/tmp" }),
 		/not allowed/,
 	);
