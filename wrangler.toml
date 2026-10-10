@@ -43,10 +43,6 @@ custom_domain = true
 [triggers]
 crons = ["0 * * * *"]
 
-[[migrations]]
-tag = "v1"
-deleted_classes = ["ShareSignalingRoom"]
-
 [vars]
 APP_DEEP_LINK_SCHEME = "risuko"
 EMAIL_FROM = "noreply@risuko.app"
