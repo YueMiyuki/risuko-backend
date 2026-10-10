@@ -125,14 +125,55 @@ test("scalar options accept the string forms the app emits", () => {
 	);
 });
 
-test("bittorrent accepts synced BEP feature toggles", () => {
+test("bittorrent accepts the corrupt-peer ban preferences", () => {
+	assert.equal(
+		validateSettingsWrite("bittorrent", {
+			"bt-ban-corrupt-peers": true,
+			"bt-ban-corrupt-strikes": 3,
+			"bt-max-outstanding-per-peer": 500,
+			"bt-max-connections": 400,
+			"dht-listen-port": 26701,
+		}),
+		null,
+	);
+	assert.match(
+		validateSettingsWrite("bittorrent", { "bt-ban-corrupt-strikes": [3] }),
+		/invalid value type/,
+	);
+});
+
+test("categories still accept keys older clients sync", () => {
 	assert.equal(
 		validateSettingsWrite("bittorrent", {
 			"bt-exclude-tracker": "udp://bad.example/announce",
 			"enable-dht": true,
 			"enable-dht6": false,
 			"enable-peer-exchange": true,
-			"dht-listen-port": 26701,
+			"bt-enable-lpd": true,
+			"bt-load-saved-metadata": true,
+		}),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("download", {
+			continue: true,
+			"follow-torrent": "mem",
+		}),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("rss", {
+			"rss-auto-update": true,
+			"rss-update-interval": 3600,
+		}),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("g2-gnutella", {
+			"gnutella-cache": "",
+			"g2-cache": "",
+			"adc-hub": "",
+			"adc-nick": "",
 		}),
 		null,
 	);

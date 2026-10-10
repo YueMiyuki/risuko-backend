@@ -198,7 +198,6 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"auto-hide-window": bool,
 		dir: str(1024),
 		"auto-file-renaming": bool,
-		continue: bool,
 		"connect-timeout": scalar(32),
 		"file-allocation": str(16),
 		"max-concurrent-downloads": scalar(32),
@@ -217,10 +216,12 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		split: scalar(32),
 		"uri-selector": str(32),
 		"user-agent": str(1024),
-		"follow-torrent": scalar(16),
 		header: str(8192),
 		"load-cookies": str(1024),
 		"bt-create-subfolder": bool,
+		// No longer synced by the client; still accepted so older clients can push this category
+		continue: bool,
+		"follow-torrent": scalar(16),
 	},
 	media: {
 		"media-format": str(256),
@@ -228,6 +229,7 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"m3u8-output-format": str(16),
 	},
 	rss: {
+		// No longer synced by the client; still accepted so older clients can push this category
 		"rss-auto-update": bool,
 		"rss-update-interval": scalar(32),
 	},
@@ -291,22 +293,26 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"saved-credentials": arrayOf(50, savedCredential),
 	},
 	bittorrent: {
-		"bt-enable-lpd": bool,
-		"bt-exclude-tracker": str(65536),
 		"bt-force-encryption": bool,
 		"bt-load-saved-metadata": bool,
 		"bt-save-metadata": bool,
 		"bt-max-peers-per-torrent": scalar(32),
 		"bt-max-outstanding-per-peer": scalar(32),
+		"bt-max-connections": scalar(32),
+		"bt-ban-corrupt-peers": bool,
+		"bt-ban-corrupt-strikes": scalar(32),
 		"bt-enable-upnp": bool,
 		"bt-upnp-lease": scalar(32),
 		"bt-enable-lsd": bool,
 		"bt-encryption-policy": str(16),
 		"bt-listen-v6": bool,
+		"dht-listen-port": scalar(32),
+		// No longer synced by the client; still accepted so older clients can push this category
+		"bt-enable-lpd": bool,
+		"bt-exclude-tracker": str(65536),
 		"enable-dht": bool,
 		"enable-dht6": bool,
 		"enable-peer-exchange": bool,
-		"dht-listen-port": scalar(32),
 	},
 	ports: {
 		"listen-port": scalar(32),
@@ -330,14 +336,15 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"nzb-body-timeout": scalar(32),
 	},
 	"g2-gnutella": {
-		"gnutella-cache": str(4096),
-		"g2-cache": str(4096),
 		"gift-enabled": bool,
 		"gift-host": str(256),
 		"gift-port": scalar(32),
+		"ed2k-server": str(4096),
+		// No longer synced by the client; still accepted so older clients can push this category
+		"gnutella-cache": str(4096),
+		"g2-cache": str(4096),
 		"adc-hub": str(1024),
 		"adc-nick": str(256),
-		"ed2k-server": str(4096),
 	},
 };
 
