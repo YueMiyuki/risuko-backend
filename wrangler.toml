@@ -19,7 +19,7 @@ namespace_id = "1001"
 limit = 120
 period = 60
 
-# OTP: 10 per 60s per email (Cache API handles longer 30s cooldown)
+# OTP: 10 per 60s per email and IP (Cache API handles longer 30s cooldown)
 [[ratelimits]]
 name = "OTP_LIMITER"
 namespace_id = "1002"
@@ -27,7 +27,7 @@ namespace_id = "1002"
 limit = 10
 period = 60
 
-# Verify: 20 per 60s per email (Cache API handles 10s cooldown)
+# Verify: 20 per 60s per email and IP (Cache API handles 10s cooldown)
 [[ratelimits]]
 name = "VERIFY_LIMITER"
 namespace_id = "1003"

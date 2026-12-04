@@ -380,3 +380,35 @@ test("misc rejects malformed or oversized entries", () => {
 		/too long/,
 	);
 });
+
+test("ports accepts every key the client syncs", () => {
+	assert.equal(
+		validateSettingsWrite("ports", {
+			"listen-port": 21301,
+			"ed2k-port": 4662,
+			"ed2k-enable-kad": true,
+			"ed2k-kad-port": 4672,
+			"ed2k-enable-upload": true,
+		}),
+		null,
+	);
+});
+
+test("inherited object members are not treated as categories or keys", () => {
+	assert.match(
+		validateSettingsWrite("constructor", { keys: 1 }),
+		/unknown settings category/,
+	);
+	assert.match(
+		validateSettingsWrite("hasOwnProperty", { length: 1 }),
+		/unknown settings category/,
+	);
+	assert.match(
+		validateSettingsWrite("appearance", { constructor: { a: 1 } }),
+		/not allowed in category/,
+	);
+	assert.match(
+		validateSettingsWrite("network", { proxy: { toString: "x" } }),
+		/invalid value type/,
+	);
+});

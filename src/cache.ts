@@ -3,6 +3,7 @@ const CACHE_URL_BASE = "https://risuko-sync.internal/cache/";
 export async function checkCooldown(
 	key: string,
 	ttlSeconds: number,
+	waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<boolean> {
 	const cacheUrl = new URL(`${CACHE_URL_BASE}${encodeURIComponent(key)}`);
 	const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
@@ -19,6 +20,11 @@ export async function checkCooldown(
 			"Content-Type": "text/plain",
 		},
 	});
-	await cache.put(cacheKey, response);
+	const putPromise = cache.put(cacheKey, response);
+	if (waitUntil) {
+		waitUntil(putPromise);
+	} else {
+		await putPromise;
+	}
 	return false;
 }

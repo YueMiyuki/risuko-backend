@@ -2,14 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	cleanupExpired,
-	consumeMagicLinkTokenByEmailAndCode,
 	createShareSession,
 	createUser,
+	deleteSettings,
 	generateDeviceCode,
 	generateOTP,
+	getSettings,
+	getShareSessionById,
 	getUserBySessionToken,
 	resolveShareSessionById,
+	SHARE_RETRY_SECONDS,
+	writeSettings,
 } from "../src/db.ts";
+import { openDb } from "./d1.mjs";
 
 test("generateOTP does not depend on Math.random", () => {
 	const originalRandom = Math.random;
@@ -98,44 +103,6 @@ test("getUserBySessionToken uses one joined lookup", async () => {
 	});
 });
 
-test("consumeMagicLinkTokenByEmailAndCode validates and marks used in one statement", async () => {
-	let prepareCalls = 0;
-	let sql = "";
-
-	const db = {
-		prepare(q) {
-			prepareCalls += 1;
-			sql = q;
-			return {
-				bind() {
-					return this;
-				},
-				async first() {
-					return {
-						id: "tok_1",
-						email: "a@b.com",
-						code: "123456",
-						expires_at: 1,
-						used: 1,
-						created_at: 1,
-					};
-				},
-			};
-		},
-	};
-
-	const row = await consumeMagicLinkTokenByEmailAndCode(
-		db,
-		"A@B.com",
-		"123456",
-	);
-
-	assert.equal(prepareCalls, 1);
-	assert.match(sql, /UPDATE magic_link_tokens/);
-	assert.match(sql, /RETURNING/);
-	assert.equal(row.id, "tok_1");
-});
-
 test("cleanupExpired batches all deletes into one round trip", async () => {
 	const sqlCalls = [];
 	let batchCalls = 0;
@@ -151,11 +118,12 @@ test("cleanupExpired batches all deletes into one round trip", async () => {
 		},
 		async batch(statements) {
 			batchCalls += 1;
-			assert.equal(statements.length, 3);
+			assert.equal(statements.length, 4);
 			return [
 				{ meta: { changes: 1 } },
 				{ meta: { changes: 2 } },
 				{ meta: { changes: 3 } },
+				{ meta: { changes: 4 } },
 			];
 		},
 	};
@@ -165,12 +133,13 @@ test("cleanupExpired batches all deletes into one round trip", async () => {
 	assert.equal(batchCalls, 1);
 	assert.match(
 		sqlCalls[0],
-		/DELETE FROM magic_link_tokens WHERE expires_at <= \? OR used = 1/,
+		/DELETE FROM magic_link_tokens WHERE created_at <= \?/,
 	);
 	assert.deepEqual(counts, {
 		magicLinkTokens: 1,
 		sessions: 2,
 		shareSessions: 3,
+		authHandoffs: 4,
 	});
 });
 
@@ -251,74 +220,81 @@ test("createShareSession retries on a device-code collision", async () => {
 	assert.equal(session.ticket, "blob-ticket");
 });
 
-test("resolveShareSessionById consumes send sessions for non-owners by device code", async () => {
-	const session = {
-		id: "share_send",
-		device_code: "ABCD1234",
-		direction: "send",
-		ticket: "blob-ticket",
-		file_meta: null,
-		user_id: "owner",
-		expires_at: 1_700_003_600,
-		created_at: 1_700_000_000,
-	};
-	let deleteSql = "";
-	const db = {
-		prepare(sql) {
-			if (/DELETE FROM share_sessions/.test(sql)) {
-				deleteSql = sql;
-				return {
-					bind() {
-						return this;
-					},
-					async first() {
-						return session;
-					},
-				};
-			}
-			throw new Error(`unexpected query: ${sql}`);
-		},
-	};
+function shareDb() {
+	const db = openDb();
+	for (const id of ["owner", "peer"]) {
+		db.sqlite
+			.prepare("INSERT INTO users (id, email) VALUES (?, ?)")
+			.run(id, `${id}@example.com`);
+	}
+	return db;
+}
 
-	const resolved = await resolveShareSessionById(db, "abcd1234", "peer");
-	assert.equal(resolved?.id, "share_send");
-	assert.match(deleteSql, /device_code = \?/);
-	assert.match(deleteSql, /user_id != \?/);
+const hour = () => Math.floor(Date.now() / 1000) + 3600;
+
+test("a share code can be looked up again for two minutes, then is gone", async () => {
+	const db = shareDb();
+	const session = await createShareSession(db, {
+		ticket: "blob-ticket",
+		userId: "owner",
+		expiresAt: hour(),
+	});
+	const code = session.device_code.toLowerCase();
+
+	const first = await resolveShareSessionById(db, code, "peer");
+	assert.equal(first?.ticket, "blob-ticket");
+	const retry = await resolveShareSessionById(db, session.id, "peer");
+	assert.equal(retry?.resolved_at, first.resolved_at);
+
+	db.sqlite
+		.prepare("UPDATE share_sessions SET resolved_at = resolved_at - ?")
+		.run(SHARE_RETRY_SECONDS);
+	assert.equal(await resolveShareSessionById(db, code, "peer"), null);
+	assert.equal(await resolveShareSessionById(db, code, "owner"), null);
+	assert.equal(await getShareSessionById(db, code), null);
+	assert.equal((await cleanupExpired(db)).shareSessions, 1);
 });
 
-test("resolveShareSessionById falls back to a plain read for the owner", async () => {
-	const session = {
-		id: "share_send",
-		device_code: "WXYZ5678",
-		direction: "send",
+test("the owner reading a share code does not start its countdown", async () => {
+	const db = shareDb();
+	const session = await createShareSession(db, {
 		ticket: "blob-ticket",
-		file_meta: null,
-		user_id: "owner",
-		expires_at: 1_700_003_600,
-		created_at: 1_700_000_000,
-	};
-	let prepareCalls = 0;
-	const db = {
-		prepare(sql) {
-			prepareCalls += 1;
-			return {
-				bind() {
-					return this;
-				},
-				async first() {
-					if (/DELETE FROM share_sessions/.test(sql)) {
-						return null;
-					}
-					if (/SELECT/.test(sql)) {
-						return session;
-					}
-					return null;
-				},
-			};
-		},
-	};
+		userId: "owner",
+		expiresAt: hour(),
+	});
+	const own = await resolveShareSessionById(db, session.id, "owner");
+	assert.equal(own?.ticket, "blob-ticket");
+	assert.equal(own.resolved_at, null);
+	assert.equal((await cleanupExpired(db)).shareSessions, 0);
+});
 
-	const resolved = await resolveShareSessionById(db, "share_send", "owner");
-	assert.equal(resolved?.id, "share_send");
-	assert.equal(prepareCalls, 2);
+test("an expired share code is refused", async () => {
+	const db = shareDb();
+	const session = await createShareSession(db, {
+		ticket: "blob-ticket",
+		userId: "owner",
+		expiresAt: 1,
+	});
+	assert.equal(
+		await resolveShareSessionById(db, session.device_code, "peer"),
+		null,
+	);
+});
+
+test("a settings write is refused when it is based on an older revision", async () => {
+	const db = shareDb();
+	const write = (data, baseRev) =>
+		writeSettings(db, "owner", "general", data, baseRev, 1_700_000_000);
+	const created = await write("{}", 0);
+	assert.equal(created, 1_700_000_000);
+	assert.equal(await write('{"a":1}', 0), null);
+	const updated = await write('{"a":1}', created);
+	assert.equal(updated, created + 1);
+	assert.equal(await write('{"a":2}', created), null);
+
+	const [row] = await getSettings(db, "owner", "general");
+	assert.deepEqual([row.data, row.rev], ['{"a":1}', updated]);
+
+	await deleteSettings(db, "owner", "general");
+	assert.equal(await write('{"a":3}', updated), 1_700_000_000);
 });

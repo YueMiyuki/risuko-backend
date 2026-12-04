@@ -1,3 +1,5 @@
+import { isChineseLocale } from "./email";
+
 export interface ShareFileMeta {
 	name: string;
 	size: number;
@@ -14,6 +16,9 @@ interface ShareLandingCopy {
 	getAppLabel: string;
 	getAppLink: string;
 	footer: string;
+	directionLabel: string;
+	copyButton: string;
+	copiedLabel: string;
 }
 
 const enCopy: ShareLandingCopy = {
@@ -28,6 +33,9 @@ const enCopy: ShareLandingCopy = {
 	getAppLabel: "Don't have Risuko yet? Download it",
 	getAppLink: "https://risuko.app",
 	footer: "Transfers are end-to-end encrypted and peer-to-peer.",
+	directionLabel: "Receive files",
+	copyButton: "Copy code",
+	copiedLabel: "Copied",
 };
 
 const zhCopy: ShareLandingCopy = {
@@ -41,17 +49,10 @@ const zhCopy: ShareLandingCopy = {
 	getAppLabel: "还没有 Risuko？立即下载",
 	getAppLink: "https://risuko.app",
 	footer: "传输全程端到端加密，点对点直连。",
+	directionLabel: "接收文件",
+	copyButton: "复制",
+	copiedLabel: "已复制",
 };
-
-function getCopy(locale?: string): ShareLandingCopy {
-	if (!locale) {
-		return enCopy;
-	}
-	if (locale === "zh" || locale.startsWith("zh-")) {
-		return zhCopy;
-	}
-	return enCopy;
-}
 
 function escapeHtml(value: string): string {
 	return value
@@ -76,14 +77,12 @@ function formatBytes(bytes: number): string {
 }
 
 export function buildShareLandingPage(params: {
-	shareId: string;
 	deviceCode: string;
 	files: ShareFileMeta[];
 	deepLinkScheme: string;
 	locale?: string;
 }): string {
-	const copy = getCopy(params.locale);
-	const heading = copy.sendingHeading;
+	const copy = isChineseLocale(params.locale) ? zhCopy : enCopy;
 	const deepLink = `${params.deepLinkScheme}://share/${encodeURIComponent(params.deviceCode)}`;
 
 	const filesMarkup =
@@ -95,10 +94,6 @@ export function buildShareLandingPage(params: {
 					)
 					.join("")}</ul>`
 			: `<p class="muted">${escapeHtml(copy.noFilesYet)}</p>`;
-
-	const directionLabel = params.locale?.startsWith("zh")
-		? "接收文件"
-		: "Receive files";
 
 	return `<!doctype html>
 <html lang="${escapeHtml(params.locale ?? "en")}">
@@ -368,11 +363,11 @@ export function buildShareLandingPage(params: {
             <div class="brand-sub">${escapeHtml(copy.title)}</div>
           </div>
         </div>
-        <span class="direction">${escapeHtml(directionLabel)}</span>
+        <span class="direction">${escapeHtml(copy.directionLabel)}</span>
       </header>
 
       <div class="sheet-body">
-        <h1 class="heading">${escapeHtml(heading)}</h1>
+        <h1 class="heading">${escapeHtml(copy.sendingHeading)}</h1>
 
         <div class="code-block">
           <span class="code-label">${escapeHtml(copy.deviceCodeLabel)}</span>
@@ -380,7 +375,7 @@ export function buildShareLandingPage(params: {
         </div>
 
         <div class="actions">
-          <button class="btn btn-copy" id="copy" type="button">${escapeHtml(params.locale?.startsWith("zh") ? "复制" : "Copy code")}</button>
+          <button class="btn btn-copy" id="copy" type="button">${escapeHtml(copy.copyButton)}</button>
           <a class="btn btn-open" href="${escapeHtml(deepLink)}">${escapeHtml(copy.openButton)}</a>
         </div>
         <p class="hint">${escapeHtml(copy.openHint)}</p>
@@ -402,8 +397,8 @@ export function buildShareLandingPage(params: {
       var code = ${JSON.stringify(params.deviceCode)};
       var btn = document.getElementById("copy");
       if (!btn) return;
-      var copied = ${JSON.stringify(params.locale?.startsWith("zh") ? "已复制" : "Copied")};
-      var label = ${JSON.stringify(params.locale?.startsWith("zh") ? "复制" : "Copy code")};
+      var copied = ${JSON.stringify(copy.copiedLabel)};
+      var label = ${JSON.stringify(copy.copyButton)};
       btn.addEventListener("click", function () {
         var done = function () {
           btn.textContent = copied;

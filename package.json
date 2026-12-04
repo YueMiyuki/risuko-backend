@@ -7,9 +7,10 @@
 		"dev": "wrangler dev",
 		"deploy": "wrangler deploy",
 		"db:create": "wrangler d1 create risuko-sync",
-		"db:migrate": "wrangler d1 execute risuko-sync --file=schema.sql",
-		"db:migrate:local": "wrangler d1 execute risuko-sync --local --file=schema.sql",
+		"db:migrate": "wrangler d1 migrations apply risuko-sync --remote",
+		"db:migrate:local": "wrangler d1 migrations apply risuko-sync --local",
 		"typecheck": "tsc --noEmit",
+		"test": "node --test test/*.test.js",
 		"fmt": "pnpx @biomejs/biome format --write"
 	},
 	"dependencies": {

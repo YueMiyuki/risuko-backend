@@ -33,26 +33,23 @@ database_name = "risuko-sync"
 database_id = "YOUR_DATABASE_ID_HERE"  # <- replace this
 ```
 
-### 4. Apply database schema
+### 4. Apply database migrations
 
-For a new database, apply the full schema:
+The files in `migrations/` are the only schema source. Apply them to the remote database, for a new database and for every update:
 
 ```bash
 pnpm db:migrate
 ```
 
-For an existing database that already has the base schema, apply unapplied migrations:
-
-```bash
-pnpm wrangler d1 migrations apply risuko-sync
-```
+Run this before deploying a newer worker. The worker reads columns that only exist after the latest migration, so deploying first breaks sign-in and sync until the migrations have run.
 
 For the local D1 database used by `wrangler dev`, run:
 
 ```bash
 pnpm db:migrate:local
-pnpm wrangler d1 migrations apply risuko-sync --local
 ```
+
+A local database that was created from the old `schema.sql` has no migration history and fails at `0001`. Delete `.wrangler/state` and run the command again.
 
 ### 5. Configure variables and secrets
 
@@ -70,6 +67,7 @@ Set local development secrets in `.dev.vars`. Use `.dev.vars.example` as the tem
 | `APP_DEEP_LINK_SCHEME` | No | `[vars]` / `.dev.vars` | Deep link scheme for auth redirects. Defaults to `risuko` in code. |
 | `EMAIL_FROM` | Yes | `[vars]` / `.dev.vars` | Sender email address for OTP and magic-link emails. |
 | `DISABLE_RATE_LIMIT` | No | `.dev.vars` | Set to any value locally to skip rate-limit bindings during development. |
+| `LOGIN_EMAILS_SERVICE_PER_HOUR` | No | `[vars]` / `.dev.vars` | Sign-in emails the whole service may send per hour before only addresses that already have an account are served. Defaults to `200`. |
 
 Non-secret production variables live in `wrangler.toml` under `[vars]`:
 
@@ -100,7 +98,17 @@ See: https://developers.cloudflare.com/email-service/get-started/send-emails/
 pnpm deploy
 ```
 
+When updating an existing deployment, apply new migrations first (step 4), then deploy, then roll out the app.
+
 Your backend will be live at `https://risuko-sync.<your-subdomain>.workers.dev`.
+
+### Client requirements
+
+- Signed-in requests must carry `X-Risuko-Client: 2` or higher. Apps released before the sign-in handoff do not send it; they are refused with `403`, which makes them sign out, and they cannot sign in again until they are updated.
+- Sign-in always uses the handoff: the app sends a challenge with `/auth/magic-link` and `/auth/github`, and finishes with its secret at `/auth/verify-otp` or `/auth/exchange`. The server never puts a session token in a `risuko://` link.
+- `PUT /settings` requires `baseRev`, the revision the push is based on (`0` when the app has none). A push based on an older revision gets `409` with the current `rev`, `updatedAt` and `data`.
+- The sign-in endpoints (`/auth/magic-link`, `/auth/verify-otp`, `/auth/exchange`) refuse requests whose `Origin` is another website. The Risuko app and clients that send no `Origin` header are unaffected.
+- A share code stays usable for two minutes after another account first looks it up, then stops working.
 
 ### 9. Configure the app
 
@@ -116,7 +124,7 @@ Useful checks:
 
 ```bash
 pnpm typecheck
-node --test test/db.test.js
+pnpm test
 ```
 
 This project uses local binding simulation by default during `wrangler dev`. For real email sending during development, add `remote = true` to the `[[send_email]]` binding.

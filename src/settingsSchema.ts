@@ -31,21 +31,35 @@ const strArr =
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 	typeof v === "object" && v !== null && !Array.isArray(v);
 
-const flatRecord =
-	(maxKeys: number, keyLen: number, valueLen: number): Validator =>
-	(v) => {
+const flatRecord = (
+	maxKeys: number,
+	keyLen: number,
+	valueLen: number,
+): Validator => {
+	const valueValidator = scalar(valueLen);
+	return (v) => {
 		if (!isPlainObject(v)) {
 			return false;
 		}
-		const entries = Object.entries(v);
-		return (
-			entries.length <= maxKeys &&
-			entries.every(
-				([key, value]) =>
-					key.length <= keyLen && (value === null || scalar(valueLen)(value)),
-			)
-		);
+		let count = 0;
+		for (const key in v) {
+			if (!Object.hasOwn(v, key)) {
+				continue;
+			}
+			count += 1;
+			if (count > maxKeys || key.length > keyLen) {
+				return false;
+			}
+			const value = v[key];
+			if (value !== null && !valueValidator(value)) {
+				return false;
+			}
+		}
+		return true;
 	};
+};
+
+export const STATS_PART_BYTES = 1_900_000;
 
 const jsonObject =
 	(maxBytes: number): Validator =>
@@ -62,10 +76,15 @@ const shape =
 		if (!isPlainObject(v)) {
 			return false;
 		}
-		return Object.entries(v).every(([key, value]) => {
-			const check = fields[key];
-			return check !== undefined && (value === undefined || check(value));
-		});
+		for (const key in v) {
+			if (!Object.hasOwn(v, key)) {
+				continue;
+			}
+			if (!Object.hasOwn(fields, key) || !fields[key](v[key])) {
+				return false;
+			}
+		}
+		return true;
 	};
 
 const arrayOf =
@@ -97,14 +116,7 @@ const nestedProxy = shape({
 	p2p: proxyP2pProfile,
 });
 
-const legacyProxy = shape({
-	enable: bool,
-	server: str(2048),
-	bypass: str(4096),
-	scope: strArr(8, 32),
-});
-
-const proxy: Validator = (v) => nestedProxy(v) || legacyProxy(v);
+const proxy: Validator = (v) => nestedProxy(v) || proxyHttpProfile(v);
 
 const taskRoutingRule = shape({
 	id: str(64),
@@ -114,15 +126,23 @@ const taskRoutingRule = shape({
 	enabled: bool,
 });
 
+const SCALAR_32K = scalar(32768);
+
 const savedCredential: Validator = (v) => {
 	if (!isPlainObject(v)) {
 		return false;
 	}
-	const entries = Object.entries(v);
-	return (
-		entries.length <= 24 &&
-		entries.every(([key, value]) => key.length <= 64 && scalar(32768)(value))
-	);
+	let count = 0;
+	for (const key in v) {
+		if (!Object.hasOwn(v, key)) {
+			continue;
+		}
+		count += 1;
+		if (count > 24 || key.length > 64 || !SCALAR_32K(v[key])) {
+			return false;
+		}
+	}
+	return true;
 };
 
 const usenetProfile: Validator = shape({
@@ -235,9 +255,9 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 	},
 	stats: {
 		version: scalar(16),
-		baselines: jsonObject(1024 * 1024),
-		monthly: jsonObject(1024 * 1024),
-		speed: jsonObject(1024 * 1024),
+		baselines: jsonObject(STATS_PART_BYTES),
+		monthly: jsonObject(STATS_PART_BYTES),
+		speed: jsonObject(STATS_PART_BYTES),
 	},
 	"task-routing": {
 		"task-routing-rules": arrayOf(64, taskRoutingRule),
@@ -319,6 +339,7 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"ed2k-port": scalar(32),
 		"ed2k-enable-kad": bool,
 		"ed2k-kad-port": scalar(32),
+		"ed2k-enable-upload": bool,
 	},
 	ftp: {
 		"ftp-passwd": str(512),
@@ -350,31 +371,44 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 
 export const MISC_CATEGORY = "misc";
 
+const MISC_SCALAR = scalar(8192);
+const MISC_STR_ARR = strArr(512, 256);
+const MISC_FLAT_RECORD = flatRecord(128, 64, 8192);
+
 const miscValue: Validator = (v) =>
-	v === null ||
-	scalar(8192)(v) ||
-	strArr(512, 256)(v) ||
-	flatRecord(128, 64, 8192)(v);
+	v === null || MISC_SCALAR(v) || MISC_STR_ARR(v) || MISC_FLAT_RECORD(v);
 
 function validateMiscWrite(data: Record<string, unknown>): string | null {
-	const entries = Object.entries(data);
-	if (entries.length > 256) {
-		return "too many keys in misc category";
-	}
-	for (const [key, value] of entries) {
+	let count = 0;
+	for (const key in data) {
+		if (!Object.hasOwn(data, key)) {
+			continue;
+		}
+		count += 1;
+		if (count > 256) {
+			return "too many keys in misc category";
+		}
 		if (key.length > 64) {
 			return `key "${key.slice(0, 64)}" is too long in misc category`;
 		}
-		if (value !== undefined && !miscValue(value)) {
+		if (!miscValue(data[key])) {
 			return `invalid value for key "${key}" in misc category`;
 		}
 	}
 	return null;
 }
 
+const STATS_FAST_SCHEMA: Record<string, Validator> = {
+	version: scalar(16),
+	baselines: isPlainObject,
+	monthly: isPlainObject,
+	speed: isPlainObject,
+};
+
 export function validateSettingsWrite(
 	category: unknown,
 	data: unknown,
+	options?: { withinStatsBudget?: boolean },
 ): string | null {
 	if (typeof category !== "string") {
 		return "category must be a string";
@@ -385,16 +419,21 @@ export function validateSettingsWrite(
 	if (category === MISC_CATEGORY) {
 		return validateMiscWrite(data);
 	}
-	const keySchema = SETTINGS_SCHEMA[category];
-	if (!keySchema) {
+	if (!Object.hasOwn(SETTINGS_SCHEMA, category)) {
 		return `unknown settings category "${category.slice(0, 64)}"`;
 	}
-	for (const [key, value] of Object.entries(data)) {
-		const check = keySchema[key];
-		if (!check) {
+	const keySchema =
+		category === "stats" && options?.withinStatsBudget
+			? STATS_FAST_SCHEMA
+			: SETTINGS_SCHEMA[category];
+	for (const key in data) {
+		if (!Object.hasOwn(data, key)) {
+			continue;
+		}
+		if (!Object.hasOwn(keySchema, key)) {
 			return `key "${key.slice(0, 64)}" is not allowed in category "${category}"`;
 		}
-		if (!check(value)) {
+		if (!keySchema[key](data[key])) {
 			return `invalid value type for key "${key}" in category "${category}"`;
 		}
 	}

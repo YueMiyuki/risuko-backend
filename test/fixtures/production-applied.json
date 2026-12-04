@@ -1,0 +1,5 @@
+[
+	"0001_add_magic_token.sql",
+	"0002_cleanup_indexes.sql",
+	"0003_add_share_sessions.sql"
+]
