@@ -2,15 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	SETTINGS_SCHEMA,
+	STATS_PART_BYTES,
 	validateSettingsWrite,
 } from "../src/settingsSchema.ts";
 
-test("accepts a valid download category payload", () => {
+test("accepts a valid download category payload including v1.4.0 keys", () => {
 	assert.equal(
 		validateSettingsWrite("download", {
-			dir: "/home/user/Downloads",
 			"auto-file-renaming": true,
 			"max-overall-download-limit": "5M",
+			"auto-retry-max-attempts": 5,
+			"bt-upload-rate-limit": "2M",
+			"send-auth-to-all-mirrors": false,
 			split: 8,
 			continue: "true",
 		}),
@@ -42,7 +45,7 @@ test("accepts the nested HTTP and P2P proxy preference used by the desktop clien
 			"no-proxy": "localhost,127.0.0.1",
 			"p2p-proxy": "socks5h://127.0.0.1:1080",
 			"p2p-no-proxy": "localhost",
-			"p2p-udp-proxy": "socks5h://127.0.0.1:1081",
+			"p2p-udp-proxy": "socks5h://[::1]:1081",
 			"p2p-udp-no-proxy": "10.0.0.0/8",
 		}),
 		null,
@@ -61,6 +64,57 @@ test("accepts the structured proxy preference used by the desktop client", () =>
 		}),
 		null,
 	);
+});
+
+test("rejects proxy URLs containing embedded credentials", () => {
+	assert.match(
+		validateSettingsWrite("network", {
+			"all-proxy": "http://alice:s3cret@proxy.example:8080",
+		}),
+		/invalid value type/,
+	);
+	assert.match(
+		validateSettingsWrite("network", {
+			"p2p-proxy": "socks5h://user@proxy.example:1080",
+		}),
+		/invalid value type/,
+	);
+	assert.match(
+		validateSettingsWrite("network", {
+			"p2p-udp-proxy": "user:pass@127.0.0.1:1081",
+		}),
+		/invalid value type/,
+	);
+	assert.match(
+		validateSettingsWrite("network", {
+			proxy: {
+				enable: true,
+				server: "http://alice:s3cret@127.0.0.1:8080",
+			},
+		}),
+		/invalid value type/,
+	);
+	assert.match(
+		validateSettingsWrite("network", {
+			proxy: {
+				http: { enable: true, server: "http://alice:s3cret@127.0.0.1:8080" },
+			},
+		}),
+		/invalid value type/,
+	);
+	assert.match(
+		validateSettingsWrite("network", {
+			proxy: {
+				p2p: {
+					enable: true,
+					server: "socks5h://127.0.0.1:1080",
+					udp: { server: "socks5h://bob:pw@127.0.0.1:1081" },
+				},
+			},
+		}),
+		/invalid value type/,
+	);
+	assert.equal(validateSettingsWrite("network", { "all-proxy": "" }), null);
 });
 
 test("accepts an empty data object", () => {
@@ -109,7 +163,7 @@ test("rejects wrong value types", () => {
 
 test("rejects oversized strings", () => {
 	assert.match(
-		validateSettingsWrite("download", { dir: "x".repeat(2000) }),
+		validateSettingsWrite("download", { out: "x".repeat(2000) }),
 		/invalid value type/,
 	);
 });
@@ -122,6 +176,33 @@ test("scalar options accept the string forms the app emits", () => {
 			"follow-torrent": "mem",
 		}),
 		null,
+	);
+});
+
+test("directories allows up to 128 favorite directories", () => {
+	assert.equal(
+		validateSettingsWrite("directories", {
+			"favorite-directories": Array.from({ length: 64 }, (_, i) => `/dir/${i}`),
+		}),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("directories", {
+			"favorite-directories": Array.from(
+				{ length: 128 },
+				(_, i) => `/dir/${i}`,
+			),
+		}),
+		null,
+	);
+	assert.match(
+		validateSettingsWrite("directories", {
+			"favorite-directories": Array.from(
+				{ length: 129 },
+				(_, i) => `/dir/${i}`,
+			),
+		}),
+		/invalid value type/,
 	);
 });
 
@@ -179,7 +260,7 @@ test("categories still accept keys older clients sync", () => {
 	);
 });
 
-test("usenet accepts non-secret provider metadata and archive defaults", () => {
+test("usenet accepts non-secret provider metadata, nullable timestamps, and archive defaults", () => {
 	assert.equal(
 		validateSettingsWrite("usenet", {
 			"usenet-profiles": [
@@ -193,11 +274,18 @@ test("usenet accepts non-secret provider metadata and archive defaults", () => {
 					priority: 0,
 					maxConnections: 8,
 					allowPlain: false,
+					deletedAt: null,
+					updatedAt: null,
 				},
 			],
 			"usenet-archive-limits": {
 				maxEntries: 500000,
 				maxExpandedBytes: 2147483648,
+				maxEntryBytes: 1073741824,
+				maxNestingDepth: 4,
+				maxCompressionRatio: 100,
+				freeSpaceReserveBytes: 536870912,
+				maxActiveSeconds: 600,
 			},
 			"usenet-cleanup-mode": "keep-all",
 		}),
@@ -211,7 +299,7 @@ test("usenet accepts non-secret provider metadata and archive defaults", () => {
 	);
 });
 
-test("accepts all newly synced protocol preference keys", () => {
+test("accepts all newly synced non-secret protocol preference keys", () => {
 	assert.equal(
 		validateSettingsWrite("ports", {
 			"ed2k-enable-kad": false,
@@ -227,7 +315,58 @@ test("accepts all newly synced protocol preference keys", () => {
 		validateSettingsWrite("engine", {
 			"pbh-enable": true,
 			"pbh-listen-port": 16801,
-			"pbh-rpc-secret": "token",
+		}),
+		null,
+	);
+});
+
+test("rejects plaintext secrets, retired credentials, and device-local or RCE keys", () => {
+	const rejected = [
+		["network", { cookie: "session=abc" }],
+		["download", { header: "Authorization: Bearer x" }],
+		["download", { dir: "/home/user/Downloads" }],
+		["download", { "netrc-path": "/home/user/.netrc" }],
+		["download", { "load-cookies": "/home/user/cookies.txt" }],
+		["directories", { "file-category-dirs": { video: "/v" } }],
+		["notifications", { "completion-script-enabled": true }],
+		["notifications", { "completion-script-command": "/bin/sh" }],
+		["notifications", { "completion-script-args": "-c evil" }],
+		["engine", { "rpc-secret": "s" }],
+		["engine", { "pbh-rpc-secret": "s" }],
+		["engine", { "external-engine-secret": "s" }],
+		["logs", { "log-dir-override": "/var/log" }],
+		["ftp", { "ftp-passwd": "pw" }],
+		["ftp", { "sftp-passwd": "pw" }],
+		["ftp", { "sftp-private-key": "-----BEGIN" }],
+		["ftp", { "sftp-private-key-passphrase": "pw" }],
+	];
+	for (const [category, data] of rejected) {
+		assert.match(
+			validateSettingsWrite(category, data),
+			/not allowed/,
+			`${category}:${Object.keys(data)[0]}`,
+		);
+	}
+	assert.match(
+		validateSettingsWrite("credentials", {
+			"saved-credentials": [{ id: "c1", host: "ftp.example.com" }],
+		}),
+		/unknown settings category/,
+	);
+	assert.match(
+		validateSettingsWrite("task-routing", {
+			"task-routing-rules": [{ id: "a", dir: "/data" }],
+		}),
+		/unknown settings category/,
+	);
+	assert.equal(
+		validateSettingsWrite("ftp", { "ftp-user": "alice", "sftp-user": "bob" }),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("notifications", {
+			"task-notification": true,
+			"completion-script-timeout-ms": 5000,
 		}),
 		null,
 	);
@@ -263,46 +402,6 @@ test("proxy object rejects unknown fields and bad shapes", () => {
 	);
 });
 
-test("task routing rules enforce the rule shape", () => {
-	assert.equal(
-		validateSettingsWrite("task-routing", {
-			"task-routing-rules": [
-				{
-					id: "a",
-					label: "ISO",
-					pattern: "*.iso",
-					dir: "/data",
-					enabled: true,
-				},
-			],
-		}),
-		null,
-	);
-	assert.match(
-		validateSettingsWrite("task-routing", {
-			"task-routing-rules": [{ id: "a", payload: { nested: true } }],
-		}),
-		/invalid value type/,
-	);
-});
-
-test("saved credentials must be flat scalar objects", () => {
-	assert.equal(
-		validateSettingsWrite("credentials", {
-			"saved-credentials": [
-				{ id: "c1", host: "ftp.example.com", ftpUser: "u", createdAt: 1 },
-			],
-		}),
-		null,
-	);
-	assert.match(
-		validateSettingsWrite("credentials", {
-			"saved-credentials": [{ id: "c1", blob: { nested: "storage" } }],
-		}),
-		/invalid value type/,
-	);
-});
-
 test("protocols is a flat record", () => {
 	assert.equal(
 		validateSettingsWrite("protocols", {
@@ -318,7 +417,7 @@ test("protocols is a flat record", () => {
 	);
 });
 
-test("stats category accepts the exported stats store shape", () => {
+test("stats category accepts the exported stats store shape and checks UTF-8 byte budget", () => {
 	assert.equal(
 		validateSettingsWrite("stats", {
 			version: 1,
@@ -348,6 +447,15 @@ test("stats category accepts the exported stats store shape", () => {
 		validateSettingsWrite("stats", { surprise: true }),
 		/not allowed/,
 	);
+	// Each CJK char is 1 UTF-16 code unit but 3 UTF-8 bytes
+	const cjkCount = Math.floor(STATS_PART_BYTES / 2);
+	assert.ok(cjkCount < STATS_PART_BYTES);
+	assert.match(
+		validateSettingsWrite("stats", {
+			monthly: { text: "中".repeat(cjkCount) },
+		}),
+		/invalid value type/,
+	);
 });
 
 test("every category has at least one key", () => {
@@ -356,15 +464,77 @@ test("every category has at least one key", () => {
 	}
 });
 
-test("misc catch-all accepts arbitrary bounded keys (incl. new settings)", () => {
+test("misc catch-all accepts arbitrary bounded non-secret keys", () => {
 	assert.equal(
 		validateSettingsWrite("misc", {
 			"clipboard-watch": true,
 			"clipboard-watch-extensions": ["zip", "iso", "torrent"],
-			"clipboard-watch-notice-seen": true,
-			"legal-accepted": false,
 			"some-future-setting": "value",
 			"a-future-number": 42,
+		}),
+		null,
+	);
+});
+
+test("misc and engine-overrides reject prototype, secret, and device-local keys", () => {
+	const blockedKeys = [
+		"__proto__",
+		"constructor",
+		"prototype",
+		"my-passwd",
+		"user-password",
+		"key-passphrase",
+		"api-secret",
+		"auth-token",
+		"session-cookie",
+		"ssh-private-key",
+		"authorization",
+		"header",
+		"custom-header",
+		"risuko-completion-script-command",
+		"risuko-completion-script-enabled",
+		"rpc-allow-any-dir",
+		"rpc-host",
+		"usenet-profiles",
+		"upload-sink-id",
+		"risuko-seed-in-place",
+		"risuko-rpc-untrusted",
+		"cloud-sync-token",
+		"cloud-sync-auto",
+		"legal-accepted",
+		"clipboard-watch-notice-seen",
+		"default-client-off",
+		"dir",
+		"log-dir-override",
+	];
+	for (const key of blockedKeys) {
+		const miscPayload = JSON.parse(`{"${key}": "x"}`);
+		assert.match(
+			validateSettingsWrite("misc", miscPayload),
+			/not allowed/,
+			`misc should reject ${key}`,
+		);
+		const overridePayload = JSON.parse(`{"engine-overrides":{"${key}":"x"}}`);
+		assert.match(
+			validateSettingsWrite("engine", overridePayload),
+			/invalid value type/,
+			`engine-overrides should reject ${key}`,
+		);
+	}
+	assert.match(
+		validateSettingsWrite("engine", {
+			"engine-overrides": {
+				"http-proxy": "http://alice:secret@proxy.example:8080",
+			},
+		}),
+		/invalid value type/,
+	);
+	assert.equal(
+		validateSettingsWrite("engine", {
+			"engine-overrides": {
+				"max-connection-per-server": 8,
+				"http-proxy": "http://127.0.0.1:8080",
+			},
 		}),
 		null,
 	);

@@ -1,5 +1,104 @@
 type Validator = (value: unknown) => boolean;
 
+const TEXT_ENCODER = new TextEncoder();
+
+const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const BLOCKED_SYNC_KEYS = new Set([
+	"cookie",
+	"header",
+	"rpc-secret",
+	"pbh-rpc-secret",
+	"external-engine-secret",
+	"saved-credentials",
+	"ftp-passwd",
+	"sftp-passwd",
+	"sftp-private-key",
+	"sftp-private-key-passphrase",
+	"completion-script-enabled",
+	"completion-script-command",
+	"completion-script-args",
+	"dir",
+	"netrc-path",
+	"load-cookies",
+	"file-category-dirs",
+	"task-routing-rules",
+	"log-dir-override",
+	"rpc-allow-any-dir",
+	"rpc-host",
+	"legal-accepted",
+	"clipboard-watch-notice-seen",
+	"default-client-off",
+]);
+
+const SECRET_KEY_PARTS = [
+	"passwd",
+	"password",
+	"passphrase",
+	"secret",
+	"token",
+	"cookie",
+	"private-key",
+	"authorization",
+	"header",
+];
+
+const BLOCKED_FOLDED_KEYS = new Set([
+	"rpcallowanydir",
+	"rpchost",
+	"usenetprofiles",
+	"uploadsinkid",
+	"risukoseedinplace",
+	"risukorpcuntrusted",
+	"savedcredentials",
+	"completionscriptenabled",
+	"completionscriptcommand",
+	"completionscriptargs",
+	"dir",
+	"netrcpath",
+	"loadcookies",
+	"filecategorydirs",
+	"taskroutingrules",
+	"logdiroverride",
+	"legalaccepted",
+	"clipboardwatchnoticeseen",
+	"defaultclientoff",
+]);
+
+function isDisallowedDynamicKey(key: string): boolean {
+	if (PROTO_KEYS.has(key)) {
+		return true;
+	}
+	const lower = key.toLowerCase();
+	if (BLOCKED_SYNC_KEYS.has(lower) || lower.startsWith("cloud-sync-")) {
+		return true;
+	}
+	for (const part of SECRET_KEY_PARTS) {
+		if (lower.includes(part)) {
+			return true;
+		}
+	}
+	const folded = lower.replace(/[^a-z0-9]/g, "");
+	return (
+		folded.includes("privatekey") ||
+		folded.startsWith("risukocompletionscript") ||
+		folded.startsWith("cloudsync") ||
+		BLOCKED_FOLDED_KEYS.has(folded)
+	);
+}
+
+function hasEmbeddedCredentials(raw: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return false;
+	}
+	const schemeEnd = trimmed.indexOf("://");
+	const rest = schemeEnd >= 0 ? trimmed.slice(schemeEnd + 3) : trimmed;
+	const authorityEnd = rest.search(/[/?#]/);
+	const authority = authorityEnd >= 0 ? rest.slice(0, authorityEnd) : rest;
+	return authority.includes("@");
+}
+
 const bool: Validator = (v) =>
 	typeof v === "boolean" ||
 	v === 0 ||
@@ -14,12 +113,22 @@ const str =
 	(v) =>
 		typeof v === "string" && v.length <= maxLen;
 
+const proxyStr =
+	(maxLen: number): Validator =>
+	(v) =>
+		typeof v === "string" && v.length <= maxLen && !hasEmbeddedCredentials(v);
+
 const scalar =
 	(maxLen = 32): Validator =>
 	(v) =>
 		typeof v === "boolean" ||
 		(typeof v === "number" && Number.isFinite(v)) ||
 		(typeof v === "string" && v.length <= maxLen);
+
+const nullable =
+	(inner: Validator): Validator =>
+	(v) =>
+		v === null || inner(v);
 
 const strArr =
 	(maxItems: number, itemLen: number): Validator =>
@@ -35,6 +144,7 @@ const flatRecord = (
 	maxKeys: number,
 	keyLen: number,
 	valueLen: number,
+	opts?: { rejectUrlCredentials?: boolean },
 ): Validator => {
 	const valueValidator = scalar(valueLen);
 	return (v) => {
@@ -47,11 +157,23 @@ const flatRecord = (
 				continue;
 			}
 			count += 1;
-			if (count > maxKeys || key.length > keyLen) {
+			if (
+				count > maxKeys ||
+				key.length > keyLen ||
+				isDisallowedDynamicKey(key)
+			) {
 				return false;
 			}
 			const value = v[key];
 			if (value !== null && !valueValidator(value)) {
+				return false;
+			}
+			if (
+				opts?.rejectUrlCredentials &&
+				typeof value === "string" &&
+				(key.toLowerCase().includes("proxy") || value.includes("://")) &&
+				hasEmbeddedCredentials(value)
+			) {
 				return false;
 			}
 		}
@@ -67,7 +189,7 @@ const jsonObject =
 		if (!isPlainObject(v)) {
 			return false;
 		}
-		return JSON.stringify(v).length <= maxBytes;
+		return TEXT_ENCODER.encode(JSON.stringify(v)).byteLength <= maxBytes;
 	};
 
 const shape =
@@ -80,7 +202,11 @@ const shape =
 			if (!Object.hasOwn(v, key)) {
 				continue;
 			}
-			if (!Object.hasOwn(fields, key) || !fields[key](v[key])) {
+			if (
+				PROTO_KEYS.has(key) ||
+				!Object.hasOwn(fields, key) ||
+				!fields[key](v[key])
+			) {
 				return false;
 			}
 		}
@@ -94,19 +220,19 @@ const arrayOf =
 
 const proxyHttpProfile = shape({
 	enable: bool,
-	server: str(2048),
+	server: proxyStr(2048),
 	bypass: str(4096),
 	scope: strArr(8, 32),
 });
 
 const proxyP2pUdp = shape({
-	server: str(2048),
+	server: proxyStr(2048),
 	bypass: str(4096),
 });
 
 const proxyP2pProfile = shape({
 	enable: bool,
-	server: str(2048),
+	server: proxyStr(2048),
 	bypass: str(4096),
 	udp: proxyP2pUdp,
 });
@@ -118,33 +244,6 @@ const nestedProxy = shape({
 
 const proxy: Validator = (v) => nestedProxy(v) || proxyHttpProfile(v);
 
-const taskRoutingRule = shape({
-	id: str(64),
-	label: str(256),
-	pattern: str(1024),
-	dir: str(1024),
-	enabled: bool,
-});
-
-const SCALAR_32K = scalar(32768);
-
-const savedCredential: Validator = (v) => {
-	if (!isPlainObject(v)) {
-		return false;
-	}
-	let count = 0;
-	for (const key in v) {
-		if (!Object.hasOwn(v, key)) {
-			continue;
-		}
-		count += 1;
-		if (count > 24 || key.length > 64 || !SCALAR_32K(v[key])) {
-			return false;
-		}
-	}
-	return true;
-};
-
 const usenetProfile: Validator = shape({
 	id: str(64),
 	name: str(256),
@@ -155,8 +254,8 @@ const usenetProfile: Validator = shape({
 	priority: scalar(16),
 	maxConnections: scalar(16),
 	allowPlain: bool,
-	deletedAt: scalar(32),
-	updatedAt: scalar(32),
+	deletedAt: nullable(scalar(32)),
+	updatedAt: nullable(scalar(32)),
 });
 
 const usenetArchiveLimits: Validator = shape({
@@ -185,13 +284,12 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 	},
 	network: {
 		proxy,
-		"all-proxy": str(2048),
+		"all-proxy": proxyStr(2048),
 		"no-proxy": str(4096),
-		"p2p-proxy": str(2048),
+		"p2p-proxy": proxyStr(2048),
 		"p2p-no-proxy": str(4096),
-		"p2p-udp-proxy": str(2048),
+		"p2p-udp-proxy": proxyStr(2048),
 		"p2p-udp-no-proxy": str(4096),
-		cookie: str(16384),
 	},
 	tracker: {
 		"auto-sync-tracker": bool,
@@ -200,9 +298,8 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"bt-tracker": str(65536),
 	},
 	directories: {
-		"favorite-directories": strArr(16, 1024),
-		"history-directories": strArr(16, 1024),
-		"file-category-dirs": flatRecord(32, 64, 1024),
+		"favorite-directories": strArr(128, 1024),
+		"history-directories": strArr(64, 1024),
 	},
 	download: {
 		"run-mode": scalar(16),
@@ -210,13 +307,13 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"new-task-show-downloading": bool,
 		"auto-retry": bool,
 		"auto-retry-interval": scalar(32),
+		"auto-retry-max-attempts": scalar(32),
 		"auto-retry-strategy": str(16),
 		"no-confirm-before-delete-task": bool,
 		"resume-all-when-app-launched": bool,
 		"use-remote-file-time": bool,
 		"keep-window-state": bool,
 		"auto-hide-window": bool,
-		dir: str(1024),
 		"auto-file-renaming": bool,
 		"connect-timeout": scalar(32),
 		"file-allocation": str(16),
@@ -224,9 +321,9 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"max-download-limit": scalar(32),
 		"max-overall-download-limit": scalar(32),
 		"max-overall-upload-limit": scalar(32),
+		"bt-upload-rate-limit": scalar(32),
 		"engine-mode": str(8),
 		"max-worker-retries": scalar(32),
-		"netrc-path": str(1024),
 		"no-netrc": bool,
 		out: str(1024),
 		referer: str(4096),
@@ -235,9 +332,8 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"seed-time": scalar(32),
 		split: scalar(32),
 		"uri-selector": str(32),
+		"send-auth-to-all-mirrors": bool,
 		"user-agent": str(1024),
-		header: str(8192),
-		"load-cookies": str(1024),
 		"bt-create-subfolder": bool,
 		// No longer synced by the client; still accepted so older clients can push this category
 		continue: bool,
@@ -259,14 +355,8 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		monthly: jsonObject(STATS_PART_BYTES),
 		speed: jsonObject(STATS_PART_BYTES),
 	},
-	"task-routing": {
-		"task-routing-rules": arrayOf(64, taskRoutingRule),
-	},
 	notifications: {
 		"task-notification": bool,
-		"completion-script-enabled": bool,
-		"completion-script-command": str(2048),
-		"completion-script-args": str(4096),
 		"completion-script-timeout-ms": scalar(32),
 	},
 	"low-speed": {
@@ -287,13 +377,12 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"external-engine-enabled": bool,
 		"external-engine-host": str(256),
 		"external-engine-port": scalar(32),
-		"external-engine-secret": str(512),
-		"engine-overrides": flatRecord(64, 64, 2048),
+		"engine-overrides": flatRecord(64, 64, 2048, {
+			rejectUrlCredentials: true,
+		}),
 		"rpc-listen-port": scalar(32),
-		"rpc-secret": str(512),
 		"pbh-enable": bool,
 		"pbh-listen-port": scalar(32),
-		"pbh-rpc-secret": str(512),
 	},
 	dns: {
 		"doh-enable": bool,
@@ -306,11 +395,7 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		protocols: flatRecord(16, 32, 8),
 	},
 	logs: {
-		"log-dir-override": str(1024),
 		"log-level": str(16),
-	},
-	credentials: {
-		"saved-credentials": arrayOf(50, savedCredential),
 	},
 	bittorrent: {
 		"bt-force-encryption": bool,
@@ -342,11 +427,7 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"ed2k-enable-upload": bool,
 	},
 	ftp: {
-		"ftp-passwd": str(512),
 		"ftp-user": str(256),
-		"sftp-passwd": str(512),
-		"sftp-private-key": str(32768),
-		"sftp-private-key-passphrase": str(512),
 		"sftp-user": str(256),
 	},
 	usenet: {
@@ -391,6 +472,9 @@ function validateMiscWrite(data: Record<string, unknown>): string | null {
 		if (key.length > 64) {
 			return `key "${key.slice(0, 64)}" is too long in misc category`;
 		}
+		if (isDisallowedDynamicKey(key)) {
+			return `key "${key.slice(0, 64)}" is not allowed in misc category`;
+		}
 		if (!miscValue(data[key])) {
 			return `invalid value for key "${key}" in misc category`;
 		}
@@ -430,7 +514,7 @@ export function validateSettingsWrite(
 		if (!Object.hasOwn(data, key)) {
 			continue;
 		}
-		if (!Object.hasOwn(keySchema, key)) {
+		if (PROTO_KEYS.has(key) || !Object.hasOwn(keySchema, key)) {
 			return `key "${key.slice(0, 64)}" is not allowed in category "${category}"`;
 		}
 		if (!keySchema[key](data[key])) {
