@@ -1,6 +1,8 @@
 name = "risuko-sync"
 main = "src/index.ts"
-compatibility_date = "2025-06-01"
+compatibility_date = "2026-10-06"
+workers_dev = false
+preview_urls = false
 
 [[d1_databases]]
 binding = "DB"
@@ -49,8 +51,9 @@ EMAIL_FROM = "noreply@risuko.app"
 GITHUB_CLIENT_ID = "Ov23lil8ptx4L2txG8qp"
 
 [observability]
-enabled = false
+enabled = true
 head_sampling_rate = 1
+redact_query_string = true
 
 [observability.logs]
 enabled = true
@@ -61,4 +64,4 @@ invocation_logs = true
 [observability.traces]
 enabled = true
 persist = true
-head_sampling_rate = 1
+head_sampling_rate = 0.1
