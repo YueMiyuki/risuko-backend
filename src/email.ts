@@ -28,8 +28,21 @@ const enEmailCopy: EmailCopy = {
 		"This link expires in 10 minutes. Too many sign-in emails were requested for this address, so codes are paused for now. Use the link above. If you didn't request this, you can safely ignore this email.",
 };
 
+export function escapeHtml(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
+}
+
 export function isChineseLocale(locale?: string): boolean {
-	return locale === "zh" || !!locale?.startsWith("zh-");
+	if (!locale) {
+		return false;
+	}
+	const primary = locale.split(/[;,]/)[0]?.trim() ?? "";
+	return /^zh(?:[-_]|$)/i.test(primary);
 }
 
 export function buildMagicLinkEmail(
@@ -43,7 +56,7 @@ export function buildMagicLinkEmail(
 	const codeHtml = code
 		? `<p style="color: #4a4a4a; font-size: 14px;">${copy.otpLabel}</p>
         <div style="font-size: 32px; font-weight: bold; letter-spacing: 8px; text-align: center; padding: 20px; background: #f5f5f5; border-radius: 8px; margin: 12px 0;">
-          ${code}
+          ${escapeHtml(code)}
         </div>`
 		: "";
 	return {
@@ -53,7 +66,7 @@ export function buildMagicLinkEmail(
       <div style="font-family: system-ui, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;">
         <h2 style="color: #1a1a1a;">Risuko Sync</h2>
         <p style="color: #4a4a4a; font-size: 16px;">${copy.greeting}</p>
-        <a href="${magicLinkUrl.replace(/&/g, "&amp;")}" style="display: block; text-align: center; padding: 16px 24px; background: #1a1a1a; color: #fff; text-decoration: none; border-radius: 8px; margin: 16px 0; font-weight: 500;">
+        <a href="${escapeHtml(magicLinkUrl)}" style="display: block; text-align: center; padding: 16px 24px; background: #1a1a1a; color: #fff; text-decoration: none; border-radius: 8px; margin: 16px 0; font-weight: 500;">
           ${copy.magicLinkButton}
         </a>
         ${codeHtml}

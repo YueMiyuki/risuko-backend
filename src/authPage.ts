@@ -1,4 +1,4 @@
-import { isChineseLocale } from "./email";
+import { escapeHtml, isChineseLocale } from "./email";
 
 interface AuthPageCopy {
 	title: string;
@@ -64,7 +64,7 @@ export const AUTH_PAGE_HEADERS = {
 	"Cache-Control": "no-store",
 	"Referrer-Policy": "no-referrer",
 	"Content-Security-Policy":
-		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
 	"X-Content-Type-Options": "nosniff",
 };
 
@@ -94,7 +94,7 @@ export function buildMagicLinkConfirmPage(
 		zh ? "zh" : "en",
 		`<h1>${copy.confirmHeading}</h1><p>${copy.confirmBody}</p>` +
 			`<form method="post" action="/auth/magic-link/callback">` +
-			`<input type="hidden" name="token" value="${magicToken}" />` +
+			`<input type="hidden" name="token" value="${escapeHtml(magicToken)}" />` +
 			`<input type="hidden" name="locale" value="${zh ? "zh" : "en"}" />` +
 			`<button type="submit">${copy.confirmButton}</button></form>` +
 			`<p>${hasCode ? copy.confirmHint : copy.confirmHintLinkOnly}</p>`,

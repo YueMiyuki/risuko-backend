@@ -21,62 +21,135 @@ const GITHUB_API_HEADERS = {
 	"User-Agent": "RisukoSync",
 };
 
+const MAX_ERROR_LOG_CHARS = 512;
+
+async function readTruncatedErrorBody(response: Response): Promise<string> {
+	try {
+		return (await response.text()).slice(0, MAX_ERROR_LOG_CHARS);
+	} catch {
+		return "";
+	}
+}
+
 export async function exchangeGithubCode(
 	code: string,
 	clientId: string,
 	clientSecret: string,
 	redirectUri: string,
 ): Promise<GitHubTokenResponse | null> {
-	const response = await fetch("https://github.com/login/oauth/access_token", {
-		method: "POST",
-		headers: {
-			Accept: "application/json",
-			"Content-Type": "application/json",
-		},
-		body: JSON.stringify({
-			client_id: clientId,
-			client_secret: clientSecret,
-			code,
-			redirect_uri: redirectUri,
-		}),
-	});
+	let result: unknown;
+	try {
+		const response = await fetch(
+			"https://github.com/login/oauth/access_token",
+			{
+				method: "POST",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					client_id: clientId,
+					client_secret: clientSecret,
+					code,
+					redirect_uri: redirectUri,
+				}),
+			},
+		);
 
-	if (!response.ok) {
+		if (!response.ok) {
+			const body = await readTruncatedErrorBody(response);
+			console.error(
+				JSON.stringify({
+					event: "github_token_exchange_http_error",
+					status: response.status,
+					body,
+				}),
+			);
+			return null;
+		}
+		result = await response.json();
+	} catch (err) {
 		console.error(
-			"[Risuko] GitHub token exchange HTTP error:",
-			response.status,
-			await response.text(),
+			JSON.stringify({
+				event: "github_token_exchange_failed",
+				error: err instanceof Error ? err.message : String(err),
+			}),
 		);
 		return null;
 	}
-	const result = (await response.json()) as GitHubTokenResponse;
-	if (!result.access_token) {
+
+	if (!result || typeof result !== "object") {
 		console.error(
-			"[Risuko] GitHub token exchange returned no access_token:",
-			result,
+			JSON.stringify({ event: "github_token_exchange_invalid_payload" }),
 		);
 		return null;
 	}
-	return result;
+	const record = result as Record<string, unknown>;
+	if (typeof record.access_token !== "string" || !record.access_token) {
+		console.error(
+			JSON.stringify({
+				event: "github_token_exchange_no_token",
+				oauthError: typeof record.error === "string" ? record.error : undefined,
+			}),
+		);
+		return null;
+	}
+	return {
+		access_token: record.access_token,
+		token_type: typeof record.token_type === "string" ? record.token_type : "",
+		scope: typeof record.scope === "string" ? record.scope : "",
+	};
 }
 
 export async function getGithubUser(
 	accessToken: string,
 ): Promise<GitHubUserResponse | null> {
-	const response = await fetch("https://api.github.com/user", {
-		headers: { ...GITHUB_API_HEADERS, Authorization: `Bearer ${accessToken}` },
-	});
+	let result: unknown;
+	try {
+		const response = await fetch("https://api.github.com/user", {
+			headers: {
+				...GITHUB_API_HEADERS,
+				Authorization: `Bearer ${accessToken}`,
+			},
+		});
 
-	if (!response.ok) {
-		const body = await response.text();
+		if (!response.ok) {
+			const body = await readTruncatedErrorBody(response);
+			console.error(
+				JSON.stringify({
+					event: "github_user_http_error",
+					status: response.status,
+					body,
+				}),
+			);
+			return null;
+		}
+		result = await response.json();
+	} catch (err) {
 		console.error(
-			"[Risuko] GitHub user fetch HTTP error:",
-			response.status,
-			body,
+			JSON.stringify({
+				event: "github_user_fetch_failed",
+				error: err instanceof Error ? err.message : String(err),
+			}),
 		);
 		return null;
 	}
-	return (await response.json()) as GitHubUserResponse;
+
+	if (!result || typeof result !== "object") {
+		console.error(JSON.stringify({ event: "github_user_invalid_payload" }));
+		return null;
+	}
+	const record = result as Record<string, unknown>;
+	if (
+		typeof record.id !== "number" ||
+		!Number.isSafeInteger(record.id) ||
+		typeof record.login !== "string" ||
+		!record.login
+	) {
+		console.error(JSON.stringify({ event: "github_user_invalid_payload" }));
+		return null;
+	}
+	return { id: record.id, login: record.login };
 }
 
 const MAX_GITHUB_EMAILS = 10;
@@ -96,14 +169,21 @@ export async function getGithubVerifiedEmails(
 		if (!response.ok) {
 			await response.body?.cancel();
 			console.error(
-				"[Risuko] GitHub emails fetch HTTP error:",
-				response.status,
+				JSON.stringify({
+					event: "github_emails_http_error",
+					status: response.status,
+				}),
 			);
 			return null;
 		}
 		emails = await response.json();
 	} catch (err) {
-		console.error("[Risuko] GitHub emails fetch failed:", err);
+		console.error(
+			JSON.stringify({
+				event: "github_emails_fetch_failed",
+				error: err instanceof Error ? err.message : String(err),
+			}),
+		);
 		return null;
 	}
 	if (!Array.isArray(emails)) {

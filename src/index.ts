@@ -8,7 +8,7 @@ import {
 	buildSignInFailedPage,
 	buildUpdateRequiredPage,
 } from "./authPage";
-import { checkCooldown } from "./cache";
+import { checkCooldown, clearCooldown } from "./cache";
 import {
 	cleanupExpired,
 	consumeLoginCodeAndSignIn,
@@ -21,10 +21,10 @@ import {
 	exchangeAuthHandoff,
 	generateOTP,
 	generateToken,
+	getSessionUserId,
 	getSettingCategoryBySession,
 	getSettings,
 	getSettingsBySession,
-	getSessionUserId,
 	getShareSessionById,
 	getUserByEmail,
 	getUserByGithubId,
@@ -39,6 +39,7 @@ import {
 	sameText,
 	setUserEmailAndCreateHandoff,
 	type UserRow,
+	updateGithubUsernameAndCreateHandoff,
 	writeSettingsBySession,
 } from "./db";
 import { buildMagicLinkEmail } from "./email";
@@ -57,7 +58,13 @@ import {
 	UPDATE_REQUIRED,
 } from "./middleware";
 import { STATS_PART_BYTES, validateSettingsWrite } from "./settingsSchema";
-import { buildShareLandingPage, type ShareFileMeta } from "./share";
+import {
+	buildShareLandingPage,
+	SHARE_NOT_FOUND_HEADERS,
+	SHARE_PAGE_HEADERS,
+	type ShareFileMeta,
+} from "./share";
+
 export interface Env {
 	DB: D1Database;
 	EMAIL: SendEmail;
@@ -84,21 +91,25 @@ const TEXT_DECODER = new TextDecoder();
 
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
-app.use("*", cors());
-
 const SLOW_DOWN = "Too many requests. Please slow down.";
 const RATE_LIMITED = "Rate limit exceeded. Please slow down.";
 const TRY_LATER = "Too many requests. Please try again later.";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 const OTP_RE = /^\d{6}$/;
 const HEX_TOKEN_RE = /^[0-9a-f]{64}$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
 const OAUTH_STATE_RE = /^([0-9a-f]{64})\.([A-Za-z0-9_-]{43})$/;
+const SAFE_LOCALE_RE = /^[A-Za-z0-9_-]{1,16}$/;
 const OAUTH_COOKIE = "risuko_oauth";
 const OAUTH_COOKIE_SECONDS = 10 * 60;
 const MAX_EMAIL_LENGTH = 254;
 const MAX_LOGIN_SECRET_LENGTH = 256;
+const MAX_AUTH_BODY_BYTES = 8 * 1024;
+const MAX_MAGIC_FORM_BYTES = 4 * 1024;
+const MAX_SHARE_BODY_BYTES = 256 * 1024;
+const MAX_SHARE_TICKET_LENGTH = 8192;
+const MAX_SETTINGS_BODY_BYTES = 1_900_000;
 const UNKNOWN_IP = "unknown";
 const APP_WEB_HOSTS = new Set([
 	"localhost",
@@ -107,13 +118,128 @@ const APP_WEB_HOSTS = new Set([
 	"[::1]",
 ]);
 
+function prefersJson(accept: string | undefined): boolean {
+	if (!accept) {
+		return false;
+	}
+	let jsonQ = 0;
+	let htmlQ = 0;
+	for (const part of accept.split(",")) {
+		const segments = part.split(";");
+		const type = segments[0]?.trim().toLowerCase();
+		if (type !== "application/json" && type !== "text/html") {
+			continue;
+		}
+		let q = 1;
+		for (let i = 1; i < segments.length; i += 1) {
+			const param = segments[i].trim().toLowerCase();
+			if (param.startsWith("q=")) {
+				const parsed = Number(param.slice(2));
+				q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0;
+				break;
+			}
+		}
+		if (type === "application/json") {
+			jsonQ = Math.max(jsonQ, q);
+		} else {
+			htmlQ = Math.max(htmlQ, q);
+		}
+	}
+	return jsonQ > 0 && jsonQ > htmlQ;
+}
+
+function wantsJsonRequest(c: AppContext): boolean {
+	return (
+		c.req.query("format") === "json" || prefersJson(c.req.header("Accept"))
+	);
+}
+
+const apiCors = cors();
+for (const path of [
+	"/",
+	"/config",
+	"/auth/magic-link",
+	"/auth/verify-otp",
+	"/auth/exchange",
+	"/auth/me",
+	"/auth/logout",
+	"/settings",
+	"/settings/*",
+	"/share",
+	"/share/code/*",
+]) {
+	app.use(path, apiCors);
+}
+
+app.use("/share/:id", async (c, next) => {
+	if (c.req.method !== "GET" || wantsJsonRequest(c)) {
+		return apiCors(c, next);
+	}
+	await next();
+});
+
+app.use("/auth/*", async (c, next) => {
+	c.header("Cache-Control", "no-store");
+	await next();
+});
+
+for (const path of ["/settings", "/settings/*"]) {
+	app.use(path, async (c, next) => {
+		c.header("Cache-Control", "private, no-cache");
+		c.header("Vary", "Authorization");
+		await next();
+	});
+}
+
+for (const path of ["/share", "/share/*"]) {
+	app.use(path, async (c, next) => {
+		c.header("Cache-Control", "no-store");
+		await next();
+	});
+}
+
+app.onError((err, c) => {
+	console.error(
+		JSON.stringify({
+			event: "unhandled_error",
+			method: c.req.method,
+			path: c.req.path,
+			error: err instanceof Error ? err.message : String(err),
+		}),
+	);
+	return c.json({ error: "Internal server error" }, 500);
+});
+
 function loginEmail(value: unknown): string | null {
 	return typeof value === "string" &&
 		value.length <= MAX_EMAIL_LENGTH &&
 		EMAIL_RE.test(value) &&
-		!/\p{Cs}/u.test(value)
+		!/[\p{Cc}\p{Cs}]/u.test(value)
 		? value.toLowerCase()
 		: null;
+}
+
+function parsePositiveInt(raw: string | undefined): number | undefined {
+	if (!raw) {
+		return undefined;
+	}
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function parseAcceptLanguage(header: string | undefined): string | undefined {
+	const primary = header?.split(/[;,]/)[0]?.trim();
+	return primary && SAFE_LOCALE_RE.test(primary) ? primary : undefined;
+}
+
+function resolveLocale(
+	queryLocale: string | undefined,
+	acceptLanguage: string | undefined,
+): string | undefined {
+	if (queryLocale && SAFE_LOCALE_RE.test(queryLocale)) {
+		return queryLocale;
+	}
+	return parseAcceptLanguage(acceptLanguage);
 }
 
 function fromForeignWebPage(c: AppContext): boolean {
@@ -147,17 +273,6 @@ function clientIp(c: AppContext): string {
 	return key;
 }
 
-function getWaitUntil(
-	c: AppContext,
-): ((promise: Promise<unknown>) => void) | undefined {
-	try {
-		const ctx = c.executionCtx;
-		return (promise) => ctx.waitUntil(promise);
-	} catch {
-		return undefined;
-	}
-}
-
 async function throttle(
 	c: AppContext,
 	opts: {
@@ -174,11 +289,7 @@ async function throttle(
 	}
 	if (
 		opts.cooldownSeconds &&
-		(await checkCooldown(
-			opts.cooldownKey ?? opts.key,
-			opts.cooldownSeconds,
-			getWaitUntil(c),
-		))
+		(await checkCooldown(opts.cooldownKey ?? opts.key, opts.cooldownSeconds))
 	) {
 		return c.json({ error: opts.cooldownMessage ?? opts.limitMessage }, 429);
 	}
@@ -188,556 +299,6 @@ async function throttle(
 	}
 	return null;
 }
-
-async function readJsonObject(
-	c: AppContext,
-): Promise<Record<string, unknown> | null> {
-	try {
-		const body: unknown = await c.req.json();
-		return body && typeof body === "object" && !Array.isArray(body)
-			? (body as Record<string, unknown>)
-			: null;
-	} catch {
-		return null;
-	}
-}
-
-function deepLinkScheme(env: Env): string {
-	return env.APP_DEEP_LINK_SCHEME || "risuko";
-}
-
-async function sha256Url(text: string): Promise<string> {
-	const digest = new Uint8Array(
-		await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(text)),
-	);
-	let binary = "";
-	for (const byte of digest) {
-		binary += String.fromCharCode(byte);
-	}
-	return btoa(binary)
-		.replace(/\+/g, "-")
-		.replace(/\//g, "_")
-		.replace(/=+$/, "");
-}
-
-function validChallenge(value: unknown): string | null {
-	return typeof value === "string" && CHALLENGE_RE.test(value) ? value : null;
-}
-
-function loginSecret(value: unknown): string | null {
-	return typeof value === "string" &&
-		value.length > 0 &&
-		value.length <= MAX_LOGIN_SECRET_LENGTH
-		? value
-		: null;
-}
-
-function oauthCookieOptions(c: AppContext) {
-	const secure = new URL(c.req.url).protocol === "https:";
-	return {
-		path: "/",
-		secure,
-		httpOnly: true,
-		sameSite: "Lax",
-		prefix: secure ? "host" : undefined,
-	} as const;
-}
-
-function signInFailedPage(c: AppContext, status: 400 | 502): Response {
-	const locale = c.req.header("Accept-Language")?.split(",")[0]?.trim();
-	return c.html(buildSignInFailedPage(locale), status, AUTH_PAGE_HEADERS);
-}
-
-function updateRequiredPage(c: AppContext): Response {
-	const locale = c.req.header("Accept-Language")?.split(",")[0]?.trim();
-	return c.html(buildUpdateRequiredPage(locale), 400, AUTH_PAGE_HEADERS);
-}
-
-function openApp(c: AppContext, handoff: string, status: 302 | 303): Response {
-	c.header("Cache-Control", "no-store");
-	c.header("Referrer-Policy", "no-referrer");
-	return c.redirect(`${deepLinkScheme(c.env)}://auth?code=${handoff}`, status);
-}
-
-function authPage(c: AppContext, html: string, status: 200 | 400): Response {
-	return c.html(html, status, AUTH_PAGE_HEADERS);
-}
-
-function userToJson(user: UserRow) {
-	return {
-		id: user.id,
-		email: user.email,
-		githubUsername: user.github_username,
-	};
-}
-
-app.use("*", async (c, next) => {
-	const limited = await throttle(c, {
-		limiter: c.env.RATE_LIMITER,
-		key: clientIp(c),
-		limitMessage: RATE_LIMITED,
-	});
-	if (limited) {
-		return limited;
-	}
-	await next();
-});
-
-app.get("/", (c) => c.json({ status: "ok" }));
-
-app.get("/config", (c) => {
-	const githubEnabled = !!(
-		c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET
-	);
-	const emailEnabled = !!c.env.EMAIL;
-	c.header("Cache-Control", "public, max-age=300");
-	return c.json({
-		authMethods: {
-			email: emailEnabled,
-			github: githubEnabled,
-		},
-		deepLinkScheme: deepLinkScheme(c.env),
-		loginHandoff: true,
-	});
-});
-
-for (const path of ["/auth/magic-link", "/auth/verify-otp", "/auth/exchange"]) {
-	app.post(path, async (c, next) => {
-		if (fromForeignWebPage(c)) {
-			return c.json({ error: "Sign-in must be started from Risuko" }, 403);
-		}
-		await next();
-	});
-}
-
-app.post("/auth/magic-link", async (c) => {
-	const body = await readJsonObject(c);
-	const locale = typeof body?.locale === "string" ? body.locale : undefined;
-	const normalizedEmail = loginEmail(body?.email);
-	if (!normalizedEmail) {
-		return c.json({ error: "Valid email is required" }, 400);
-	}
-	const challenge = validChallenge(body?.challenge);
-	if (!challenge) {
-		return body?.challenge == null
-			? c.json({ error: UPDATE_REQUIRED }, 403)
-			: c.json({ error: "Invalid login request" }, 400);
-	}
-
-	const ip = clientIp(c);
-	const requester = `${normalizedEmail}|${ip}`;
-
-	const limited = await throttle(c, {
-		limiter: c.env.OTP_LIMITER,
-		key: requester,
-		cooldownKey: `otp:${requester}`,
-		cooldownSeconds: 30,
-		cooldownMessage: "Please wait 30 seconds before requesting another code.",
-		limitMessage: TRY_LATER,
-	});
-	if (limited) {
-		return limited;
-	}
-
-	const code = generateOTP();
-	const expiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
-	const issued = await createMagicLinkToken(c.env.DB, {
-		email: normalizedEmail,
-		code,
-		expiresAt,
-		challenge,
-		requester: ip === UNKNOWN_IP ? null : await sha256Url(`ip:${ip}`),
-		serviceBudget: Number(c.env.LOGIN_EMAILS_SERVICE_PER_HOUR) || undefined,
-	});
-	if (!issued) {
-		return c.json(
-			{
-				error: "Too many login emails were requested. Please try again later.",
-			},
-			429,
-		);
-	}
-
-	const magicLink = new URL("/auth/magic-link/callback", c.req.url);
-	magicLink.searchParams.set("token", issued.magicToken);
-	if (locale && locale.length <= 16) {
-		magicLink.searchParams.set("locale", locale);
-	}
-
-	const { subject, html, text } = buildMagicLinkEmail(
-		issued.code,
-		magicLink.toString(),
-		locale,
-	);
-	try {
-		await c.env.EMAIL.send({
-			to: normalizedEmail,
-			from: { email: c.env.EMAIL_FROM, name: "Risuko Sync" },
-			subject,
-			html,
-			text,
-		});
-	} catch (err) {
-		const message = err instanceof Error ? err.message : "Unknown email error";
-		console.error("[Risuko] magic-link email failed:", message);
-		await releaseMagicLinkToken(c.env.DB, issued.id).catch(() => {});
-		return c.json(
-			{
-				error: `Failed to send verification email: ${message}`,
-			},
-			500,
-		);
-	}
-
-	return c.json({ success: true, linkOnly: !issued.code });
-});
-
-app.post("/auth/verify-otp", async (c) => {
-	const body = await readJsonObject(c);
-	const email = body?.email;
-	const code = body?.code;
-	if (
-		typeof email !== "string" ||
-		typeof code !== "string" ||
-		!email ||
-		!code
-	) {
-		return c.json({ error: "Email and code are required" }, 400);
-	}
-	const secret = loginSecret(body?.secret);
-	if (!secret) {
-		return c.json({ error: UPDATE_REQUIRED }, 403);
-	}
-	const normalizedEmail = loginEmail(email);
-	if (!normalizedEmail || !OTP_RE.test(code)) {
-		return c.json({ error: "Invalid or expired verification code" }, 400);
-	}
-
-	const requester = `${normalizedEmail}|${clientIp(c)}`;
-
-	const limited = await throttle(c, {
-		limiter: c.env.VERIFY_LIMITER,
-		key: requester,
-		cooldownKey: `verify:${requester}`,
-		cooldownSeconds: 10,
-		cooldownMessage: "Too many attempts. Please wait a few seconds.",
-		limitMessage: "Too many verification attempts. Please try again later.",
-	});
-	if (limited) {
-		return limited;
-	}
-
-	const challenge = await sha256Url(secret);
-	const signedIn = await consumeLoginCodeAndSignIn(
-		c.env.DB,
-		normalizedEmail,
-		code,
-		challenge,
-	);
-	if (!signedIn) {
-		return c.json({ error: "Invalid or expired verification code" }, 400);
-	}
-
-	return c.json({ token: signedIn.token, user: userToJson(signedIn.user) });
-});
-
-app.get("/auth/magic-link/callback", async (c) => {
-	const token = c.req.query("token") ?? "";
-	const locale = c.req.query("locale");
-	const live = HEX_TOKEN_RE.test(token)
-		? await liveMagicLink(c.env.DB, token)
-		: null;
-	if (!live) {
-		return authPage(c, buildMagicLinkExpiredPage(locale), 400);
-	}
-	return authPage(
-		c,
-		buildMagicLinkConfirmPage(token, locale, live.hasCode),
-		200,
-	);
-});
-
-app.post("/auth/magic-link/callback", async (c) => {
-	const form = await c.req.parseBody().catch(() => null);
-	const token = typeof form?.token === "string" ? form.token : "";
-	const handoff = HEX_TOKEN_RE.test(token)
-		? await createMagicLinkHandoff(c.env.DB, token)
-		: null;
-	if (!handoff) {
-		const locale = typeof form?.locale === "string" ? form.locale : undefined;
-		return authPage(c, buildMagicLinkExpiredPage(locale), 400);
-	}
-
-	return openApp(c, handoff, 303);
-});
-
-app.post("/auth/exchange", async (c) => {
-	const body = await readJsonObject(c);
-	const code = body?.code;
-	const secret = loginSecret(body?.secret);
-	if (typeof code !== "string" || !HEX_TOKEN_RE.test(code) || !secret) {
-		return c.json({ error: "Invalid or expired login" }, 400);
-	}
-
-	const challenge = await sha256Url(secret);
-	const signedIn = await exchangeAuthHandoff(c.env.DB, code, challenge);
-	if (!signedIn) {
-		return c.json({ error: "Invalid or expired login" }, 400);
-	}
-
-	return c.json({ token: signedIn.token, user: userToJson(signedIn.user) });
-});
-
-app.get("/auth/github", (c) => {
-	const requested = c.req.query("challenge");
-	const challenge = validChallenge(requested);
-	if (!challenge) {
-		return requested ? signInFailedPage(c, 400) : updateRequiredPage(c);
-	}
-	const nonce = generateToken();
-	setCookie(c, OAUTH_COOKIE, nonce, {
-		...oauthCookieOptions(c),
-		maxAge: OAUTH_COOKIE_SECONDS,
-	});
-	const redirectUri = `${new URL(c.req.url).origin}/auth/github/callback`;
-	const url = buildGithubAuthURL(
-		c.env.GITHUB_CLIENT_ID,
-		redirectUri,
-		`${nonce}.${challenge}`,
-	);
-	c.header("Cache-Control", "no-store");
-	return c.redirect(url, 302);
-});
-
-async function resolveGithubHandoff(
-	db: D1Database,
-	github: { id: number; login: string },
-	emails: string[],
-	challenge: string,
-): Promise<string | null> {
-	if (emails.length > 0) {
-		const owners = await getUsersByEmails(db, emails);
-		if (owners.length > 0) {
-			const byEmail = new Map<string, UserRow>();
-			for (const owner of owners) {
-				if (owner.email) {
-					byEmail.set(owner.email.toLowerCase(), owner);
-				}
-			}
-			for (const email of emails) {
-				const owner = byEmail.get(email.toLowerCase());
-				if (owner) {
-					return linkGithubAndCreateHandoff(
-						db,
-						owner.id,
-						github.id,
-						github.login,
-						challenge,
-					);
-				}
-			}
-		}
-	}
-	const email = emails[0];
-	let user: UserRow | null;
-	try {
-		user = await createUser(db, {
-			githubId: github.id,
-			githubUsername: github.login,
-			email,
-		});
-	} catch (err) {
-		console.error("[Risuko] GitHub user creation raced:", err);
-		user =
-			(await getUserByGithubId(db, github.id)) ??
-			(email ? await getUserByEmail(db, email) : null);
-	}
-	return user ? createAuthHandoff(db, user.id, challenge) : null;
-}
-
-app.get("/auth/github/callback", async (c) => {
-	const code = c.req.query("code");
-	if (!code) {
-		return signInFailedPage(c, 400);
-	}
-
-	const cookie = oauthCookieOptions(c);
-	const nonce = getCookie(c, OAUTH_COOKIE, cookie.prefix);
-	const state = OAUTH_STATE_RE.exec(c.req.query("state") ?? "");
-	if (!state || !nonce || !sameText(state[1], nonce)) {
-		return signInFailedPage(c, 400);
-	}
-	deleteCookie(c, OAUTH_COOKIE, cookie);
-
-	if (!c.env.GITHUB_CLIENT_SECRET) {
-		console.error("[Risuko] GITHUB_CLIENT_SECRET is not configured");
-		return c.json(
-			{ error: "GitHub OAuth is not configured on this server" },
-			500,
-		);
-	}
-
-	const limited = await throttle(c, {
-		limiter: c.env.RATE_LIMITER,
-		key: `gh:${clientIp(c)}`,
-		cooldownSeconds: 15,
-		cooldownMessage: TRY_LATER,
-		limitMessage: TRY_LATER,
-	});
-	if (limited) {
-		return limited;
-	}
-
-	const redirectUri = `${new URL(c.req.url).origin}/auth/github/callback`;
-	const tokenResp = await exchangeGithubCode(
-		code,
-		c.env.GITHUB_CLIENT_ID,
-		c.env.GITHUB_CLIENT_SECRET,
-		redirectUri,
-	);
-	if (!tokenResp) {
-		console.error("[Risuko] GitHub token exchange failed");
-		return c.json(
-			{
-				error:
-					"Failed to exchange GitHub code. Check your callback URL and OAuth app settings.",
-			},
-			500,
-		);
-	}
-
-	console.log(
-		"[Risuko] GitHub token exchange OK, scopes:",
-		tokenResp.scope,
-		"token_type:",
-		tokenResp.token_type,
-	);
-
-	const ghUser = await getGithubUser(tokenResp.access_token);
-	if (!ghUser) {
-		console.error(
-			"[Risuko] Failed to fetch GitHub user with token. Scopes:",
-			tokenResp.scope,
-		);
-		return c.json(
-			{
-				error:
-					"Failed to fetch GitHub user. Check that your OAuth app requests the user scope and that the token is valid.",
-			},
-			500,
-		);
-	}
-
-	const user = await getUserByGithubId(c.env.DB, ghUser.id);
-	let handoff: string | null = null;
-	if (user?.email) {
-		handoff = await createAuthHandoff(c.env.DB, user.id, state[2]);
-	} else {
-		const emails = await getGithubVerifiedEmails(tokenResp.access_token);
-		if (user) {
-			handoff = emails?.[0]
-				? await setUserEmailAndCreateHandoff(
-						c.env.DB,
-						user.id,
-						emails[0],
-						state[2],
-					)
-				: await createAuthHandoff(c.env.DB, user.id, state[2]);
-		} else if (emails) {
-			handoff = await resolveGithubHandoff(c.env.DB, ghUser, emails, state[2]);
-		}
-	}
-	if (!handoff) {
-		return signInFailedPage(c, 502);
-	}
-
-	return openApp(c, handoff, 302);
-});
-
-app.get("/auth/me", authMiddleware, async (c) => {
-	return c.json(userToJson(c.get("user")));
-});
-
-app.post("/auth/logout", async (c) => {
-	const token = bearerToken(c);
-	if (!token) {
-		return c.json({ error: "Missing or invalid Authorization header" }, 401);
-	}
-	const deleted = await logoutSession(c.env.DB, token);
-	if (!deleted) {
-		return c.json({ error: "Invalid or expired session" }, 401);
-	}
-	return c.json({ success: true });
-});
-
-function parseSettings(raw: string): unknown {
-	try {
-		return JSON.parse(raw);
-	} catch {
-		return null;
-	}
-}
-
-function parseRevEtag(header: string | undefined): number | null {
-	if (!header) {
-		return null;
-	}
-	const trimmed = header.trim().replace(/^W\//, "");
-	const match = /^"rev-(\d+)"$/.exec(trimmed);
-	if (!match) {
-		return null;
-	}
-	const rev = Number(match[1]);
-	return Number.isSafeInteger(rev) ? rev : null;
-}
-
-function checkClientAndToken(c: AppContext): string | Response {
-	if (!fromCurrentClient(c)) {
-		return c.json({ error: UPDATE_REQUIRED }, 403);
-	}
-	const token = bearerToken(c);
-	if (!token) {
-		return c.json({ error: "Missing or invalid Authorization header" }, 401);
-	}
-	return token;
-}
-
-app.get("/settings", async (c) => {
-	const token = checkClientAndToken(c);
-	if (token instanceof Response) {
-		return token;
-	}
-	const { authorized, rows } = await getSettingsBySession(c.env.DB, token);
-	if (!authorized) {
-		return c.json({ error: "Invalid or expired session" }, 401);
-	}
-	rows.sort((a, b) =>
-		a.category < b.category ? -1 : a.category > b.category ? 1 : 0,
-	);
-	let etagSource = "";
-	const settingsParts: string[] = [];
-	const timestampParts: string[] = [];
-	const revParts: string[] = [];
-	for (const row of rows) {
-		const quotedKey = JSON.stringify(row.category);
-		settingsParts.push(`${quotedKey}:${row.valid_json ? row.data : "null"}`);
-		timestampParts.push(`${quotedKey}:${row.updated_at}`);
-		revParts.push(`${quotedKey}:${row.rev}`);
-		etagSource += `${row.category}:${row.rev};`;
-	}
-	const etag = `"all-${etagSource}"`;
-	if (c.req.header("If-None-Match") === etag) {
-		c.header("ETag", etag);
-		return c.body(null, 304);
-	}
-	const payload = `{"settings":{${settingsParts.join(",")}},"timestamps":{${timestampParts.join(",")}},"revs":{${revParts.join(",")}}}`;
-	return c.body(payload, 200, {
-		"Content-Type": "application/json; charset=UTF-8",
-		ETag: etag,
-	});
-});
-
-const MAX_SETTINGS_BODY_BYTES = 1_900_000;
 
 async function readBoundedText(
 	req: Request,
@@ -790,6 +351,732 @@ async function readBoundedText(
 	return TEXT_DECODER.decode(merged);
 }
 
+async function readJsonObject(
+	c: AppContext,
+	maxBytes: number,
+): Promise<
+	{ ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413 }
+> {
+	const raw = await readBoundedText(c.req.raw, maxBytes);
+	if (raw === null) {
+		return { ok: false, status: 413 };
+	}
+	try {
+		const body: unknown = JSON.parse(raw);
+		return body && typeof body === "object" && !Array.isArray(body)
+			? { ok: true, data: body as Record<string, unknown> }
+			: { ok: false, status: 400 };
+	} catch {
+		return { ok: false, status: 400 };
+	}
+}
+
+function deepLinkScheme(env: Env): string {
+	return env.APP_DEEP_LINK_SCHEME || "risuko";
+}
+
+async function sha256Url(text: string): Promise<string> {
+	const digest = new Uint8Array(
+		await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(text)),
+	);
+	let binary = "";
+	for (const byte of digest) {
+		binary += String.fromCharCode(byte);
+	}
+	return btoa(binary)
+		.replace(/\+/g, "-")
+		.replace(/\//g, "_")
+		.replace(/=+$/, "");
+}
+
+async function sha256Hex(text: string): Promise<string> {
+	const digest = new Uint8Array(
+		await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(text)),
+	);
+	let hex = "";
+	for (const byte of digest) {
+		hex += byte.toString(16).padStart(2, "0");
+	}
+	return hex;
+}
+
+function validChallenge(value: unknown): string | null {
+	return typeof value === "string" && CHALLENGE_RE.test(value) ? value : null;
+}
+
+function loginSecret(value: unknown): string | null {
+	return typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= MAX_LOGIN_SECRET_LENGTH
+		? value
+		: null;
+}
+
+function oauthCookieOptions(c: AppContext) {
+	const secure = new URL(c.req.url).protocol === "https:";
+	return {
+		path: "/",
+		secure,
+		httpOnly: true,
+		sameSite: "Lax",
+		prefix: secure ? "host" : undefined,
+	} as const;
+}
+
+function signInFailedPage(
+	c: AppContext,
+	status: 400 | 409 | 502 | 503,
+): Response {
+	const locale = parseAcceptLanguage(c.req.header("Accept-Language"));
+	return c.html(buildSignInFailedPage(locale), status, AUTH_PAGE_HEADERS);
+}
+
+function updateRequiredPage(c: AppContext): Response {
+	const locale = parseAcceptLanguage(c.req.header("Accept-Language"));
+	return c.html(buildUpdateRequiredPage(locale), 400, AUTH_PAGE_HEADERS);
+}
+
+function openApp(c: AppContext, handoff: string, status: 302 | 303): Response {
+	c.header("Cache-Control", "no-store");
+	c.header("Referrer-Policy", "no-referrer");
+	return c.redirect(`${deepLinkScheme(c.env)}://auth?code=${handoff}`, status);
+}
+
+function authPage(
+	c: AppContext,
+	html: string,
+	status: 200 | 400 | 413,
+): Response {
+	return c.html(html, status, AUTH_PAGE_HEADERS);
+}
+
+function userToJson(user: UserRow) {
+	return {
+		id: user.id,
+		email: user.email,
+		githubUsername: user.github_username,
+	};
+}
+
+app.use("*", async (c, next) => {
+	const limited = await throttle(c, {
+		limiter: c.env.RATE_LIMITER,
+		key: clientIp(c),
+		limitMessage: RATE_LIMITED,
+	});
+	if (limited) {
+		return limited;
+	}
+	await next();
+});
+
+app.get("/", (c) => c.json({ status: "ok" }));
+
+app.get("/config", (c) => {
+	const githubEnabled = !!(
+		c.env.GITHUB_CLIENT_ID && c.env.GITHUB_CLIENT_SECRET
+	);
+	const emailEnabled = !!(c.env.EMAIL && c.env.EMAIL_FROM);
+	c.header("Cache-Control", "public, max-age=300");
+	return c.json({
+		authMethods: {
+			email: emailEnabled,
+			github: githubEnabled,
+		},
+		deepLinkScheme: deepLinkScheme(c.env),
+		loginHandoff: true,
+	});
+});
+
+for (const path of ["/auth/magic-link", "/auth/verify-otp", "/auth/exchange"]) {
+	app.post(path, async (c, next) => {
+		if (fromForeignWebPage(c)) {
+			return c.json({ error: "Sign-in must be started from Risuko" }, 403);
+		}
+		await next();
+	});
+}
+
+app.post("/auth/magic-link", async (c) => {
+	const parsed = await readJsonObject(c, MAX_AUTH_BODY_BYTES);
+	if (!parsed.ok) {
+		return c.json(
+			{
+				error:
+					parsed.status === 413
+						? "Payload too large"
+						: "Valid email is required",
+			},
+			parsed.status,
+		);
+	}
+	const body = parsed.data;
+	const locale = typeof body.locale === "string" ? body.locale : undefined;
+	const normalizedEmail = loginEmail(body.email);
+	if (!normalizedEmail) {
+		return c.json({ error: "Valid email is required" }, 400);
+	}
+	const challenge = validChallenge(body.challenge);
+	if (!challenge) {
+		return body.challenge == null
+			? c.json({ error: UPDATE_REQUIRED }, 403)
+			: c.json({ error: "Invalid login request" }, 400);
+	}
+	if (!c.env.EMAIL || !c.env.EMAIL_FROM) {
+		return c.json({ error: "Email sign-in is not configured" }, 503);
+	}
+
+	const ip = clientIp(c);
+	const requester = `${normalizedEmail}|${ip}`;
+	const cooldownKey = `otp:${requester}`;
+
+	const limited = await throttle(c, {
+		limiter: c.env.OTP_LIMITER,
+		key: requester,
+		cooldownKey,
+		cooldownSeconds: 30,
+		cooldownMessage: "Please wait 30 seconds before requesting another code.",
+		limitMessage: TRY_LATER,
+	});
+	if (limited) {
+		return limited;
+	}
+
+	const code = generateOTP();
+	const expiresAt = Math.floor(Date.now() / 1000) + 10 * 60;
+	const issued = await createMagicLinkToken(c.env.DB, {
+		email: normalizedEmail,
+		code,
+		expiresAt,
+		challenge,
+		requester: ip === UNKNOWN_IP ? null : await sha256Url(`ip:${ip}`),
+		serviceBudget: parsePositiveInt(c.env.LOGIN_EMAILS_SERVICE_PER_HOUR),
+	});
+	if (!issued) {
+		return c.json(
+			{
+				error: "Too many login emails were requested. Please try again later.",
+			},
+			429,
+		);
+	}
+
+	const magicLink = new URL("/auth/magic-link/callback", c.req.url);
+	magicLink.searchParams.set("token", issued.magicToken);
+	if (locale && SAFE_LOCALE_RE.test(locale)) {
+		magicLink.searchParams.set("locale", locale);
+	}
+
+	const { subject, html, text } = buildMagicLinkEmail(
+		issued.code,
+		magicLink.toString(),
+		locale,
+	);
+	try {
+		await c.env.EMAIL.send({
+			to: normalizedEmail,
+			from: { email: c.env.EMAIL_FROM, name: "Risuko Sync" },
+			subject,
+			html,
+			text,
+		});
+	} catch (err) {
+		const message = err instanceof Error ? err.message : "Unknown email error";
+		console.error(
+			JSON.stringify({ event: "magic_link_email_failed", error: message }),
+		);
+		await releaseMagicLinkToken(c.env.DB, issued.id).catch(() => {});
+		if (!c.env.DISABLE_RATE_LIMIT) {
+			await clearCooldown(cooldownKey);
+		}
+		return c.json({ error: "Failed to send verification email" }, 500);
+	}
+
+	return c.json({ success: true, linkOnly: !issued.code });
+});
+
+app.post("/auth/verify-otp", async (c) => {
+	if (!fromCurrentClient(c)) {
+		return c.json({ error: UPDATE_REQUIRED }, 403);
+	}
+	const parsed = await readJsonObject(c, MAX_AUTH_BODY_BYTES);
+	if (!parsed.ok) {
+		return c.json(
+			{
+				error:
+					parsed.status === 413
+						? "Payload too large"
+						: "Email and code are required",
+			},
+			parsed.status,
+		);
+	}
+	const body = parsed.data;
+	const email = body.email;
+	const code = body.code;
+	if (
+		typeof email !== "string" ||
+		typeof code !== "string" ||
+		!email ||
+		!code
+	) {
+		return c.json({ error: "Email and code are required" }, 400);
+	}
+	const secret = loginSecret(body.secret);
+	if (!secret) {
+		return c.json(
+			{
+				error: "Sign-in session expired or invalid. Please request a new code.",
+			},
+			400,
+		);
+	}
+	const normalizedEmail = loginEmail(email);
+	if (!normalizedEmail || !OTP_RE.test(code)) {
+		return c.json({ error: "Invalid or expired verification code" }, 400);
+	}
+
+	const requester = `${normalizedEmail}|${clientIp(c)}`;
+
+	const limited = await throttle(c, {
+		limiter: c.env.VERIFY_LIMITER,
+		key: requester,
+		cooldownKey: `verify:${requester}`,
+		cooldownSeconds: 10,
+		cooldownMessage: "Too many attempts. Please wait a few seconds.",
+		limitMessage: "Too many verification attempts. Please try again later.",
+	});
+	if (limited) {
+		return limited;
+	}
+
+	const challenge = await sha256Url(secret);
+	const signedIn = await consumeLoginCodeAndSignIn(
+		c.env.DB,
+		normalizedEmail,
+		code,
+		challenge,
+	);
+	if (!signedIn) {
+		return c.json({ error: "Invalid or expired verification code" }, 400);
+	}
+
+	return c.json({ token: signedIn.token, user: userToJson(signedIn.user) });
+});
+
+app.get("/auth/magic-link/callback", async (c) => {
+	const token = c.req.query("token") ?? "";
+	const locale = resolveLocale(
+		c.req.query("locale"),
+		c.req.header("Accept-Language"),
+	);
+	const live = HEX_TOKEN_RE.test(token)
+		? await liveMagicLink(c.env.DB, token)
+		: null;
+	if (!live) {
+		return authPage(c, buildMagicLinkExpiredPage(locale), 400);
+	}
+	return authPage(
+		c,
+		buildMagicLinkConfirmPage(token, locale, live.hasCode),
+		200,
+	);
+});
+
+app.post("/auth/magic-link/callback", async (c) => {
+	const raw = await readBoundedText(c.req.raw, MAX_MAGIC_FORM_BYTES);
+	const acceptLocale = parseAcceptLanguage(c.req.header("Accept-Language"));
+	if (raw === null) {
+		return authPage(c, buildMagicLinkExpiredPage(acceptLocale), 413);
+	}
+	const form = new URLSearchParams(raw);
+	const token = form.get("token") ?? "";
+	const handoff = HEX_TOKEN_RE.test(token)
+		? await createMagicLinkHandoff(c.env.DB, token)
+		: null;
+	if (!handoff) {
+		const locale = resolveLocale(
+			form.get("locale") ?? undefined,
+			c.req.header("Accept-Language"),
+		);
+		return authPage(c, buildMagicLinkExpiredPage(locale), 400);
+	}
+
+	return openApp(c, handoff, 303);
+});
+
+app.post("/auth/exchange", async (c) => {
+	const parsed = await readJsonObject(c, MAX_AUTH_BODY_BYTES);
+	if (!parsed.ok) {
+		return c.json(
+			{
+				error:
+					parsed.status === 413
+						? "Payload too large"
+						: "Invalid or expired login",
+			},
+			parsed.status,
+		);
+	}
+	const body = parsed.data;
+	const code = body.code;
+	const secret = loginSecret(body.secret);
+	if (typeof code !== "string" || !HEX_TOKEN_RE.test(code) || !secret) {
+		return c.json({ error: "Invalid or expired login" }, 400);
+	}
+
+	const challenge = await sha256Url(secret);
+	const signedIn = await exchangeAuthHandoff(c.env.DB, code, challenge);
+	if (!signedIn) {
+		return c.json({ error: "Invalid or expired login" }, 400);
+	}
+
+	return c.json({ token: signedIn.token, user: userToJson(signedIn.user) });
+});
+
+app.get("/auth/github", (c) => {
+	const requested = c.req.query("challenge");
+	const challenge = validChallenge(requested);
+	if (!challenge) {
+		return requested ? signInFailedPage(c, 400) : updateRequiredPage(c);
+	}
+	if (!c.env.GITHUB_CLIENT_ID || !c.env.GITHUB_CLIENT_SECRET) {
+		return signInFailedPage(c, 503);
+	}
+	const nonce = generateToken();
+	setCookie(c, OAUTH_COOKIE, nonce, {
+		...oauthCookieOptions(c),
+		maxAge: OAUTH_COOKIE_SECONDS,
+	});
+	const redirectUri = `${new URL(c.req.url).origin}/auth/github/callback`;
+	const url = buildGithubAuthURL(
+		c.env.GITHUB_CLIENT_ID,
+		redirectUri,
+		`${nonce}.${challenge}`,
+	);
+	c.header("Cache-Control", "no-store");
+	return c.redirect(url, 302);
+});
+
+type GithubHandoffResult =
+	| { status: "ok"; code: string }
+	| { status: "conflict" }
+	| { status: "error" };
+
+async function resolveGithubHandoff(
+	db: D1Database,
+	github: { id: number; login: string },
+	emails: string[],
+	challenge: string,
+): Promise<GithubHandoffResult> {
+	if (emails.length > 0) {
+		const owners = await getUsersByEmails(db, emails);
+		if (owners.length > 0) {
+			const byEmail = new Map<string, UserRow>();
+			for (const owner of owners) {
+				if (owner.email) {
+					byEmail.set(owner.email.toLowerCase(), owner);
+				}
+			}
+			for (const email of emails) {
+				const owner = byEmail.get(email.toLowerCase());
+				if (owner) {
+					if (owner.github_id !== null && owner.github_id !== github.id) {
+						return { status: "conflict" };
+					}
+					const code = await linkGithubAndCreateHandoff(
+						db,
+						owner.id,
+						github.id,
+						github.login,
+						challenge,
+					);
+					return code ? { status: "ok", code } : { status: "conflict" };
+				}
+			}
+		}
+	}
+	const email = emails[0];
+	try {
+		const user = await createUser(db, {
+			githubId: github.id,
+			githubUsername: github.login,
+			email,
+		});
+		const code = await createAuthHandoff(db, user.id, challenge);
+		return { status: "ok", code };
+	} catch (err) {
+		console.error(
+			JSON.stringify({
+				event: "github_user_create_raced",
+				error: err instanceof Error ? err.message : String(err),
+			}),
+		);
+		const byGithub = await getUserByGithubId(db, github.id);
+		if (byGithub) {
+			const code =
+				byGithub.github_username !== github.login
+					? await updateGithubUsernameAndCreateHandoff(
+							db,
+							byGithub.id,
+							github.login,
+							challenge,
+						)
+					: await createAuthHandoff(db, byGithub.id, challenge);
+			return { status: "ok", code };
+		}
+		if (email) {
+			const existing = await getUserByEmail(db, email);
+			if (existing) {
+				if (existing.github_id !== null) {
+					return { status: "conflict" };
+				}
+				const code = await linkGithubAndCreateHandoff(
+					db,
+					existing.id,
+					github.id,
+					github.login,
+					challenge,
+				);
+				return code ? { status: "ok", code } : { status: "conflict" };
+			}
+		}
+		return { status: "error" };
+	}
+}
+
+app.get("/auth/github/callback", async (c) => {
+	const code = c.req.query("code");
+	if (!code) {
+		return signInFailedPage(c, 400);
+	}
+
+	const cookie = oauthCookieOptions(c);
+	const nonce = getCookie(c, OAUTH_COOKIE, cookie.prefix);
+	const state = OAUTH_STATE_RE.exec(c.req.query("state") ?? "");
+	if (!state || !nonce || !(await sameText(state[1], nonce))) {
+		return signInFailedPage(c, 400);
+	}
+	deleteCookie(c, OAUTH_COOKIE, cookie);
+
+	if (!c.env.GITHUB_CLIENT_ID || !c.env.GITHUB_CLIENT_SECRET) {
+		console.error(JSON.stringify({ event: "github_oauth_not_configured" }));
+		return signInFailedPage(c, 503);
+	}
+
+	const redirectUri = `${new URL(c.req.url).origin}/auth/github/callback`;
+	const tokenResp = await exchangeGithubCode(
+		code,
+		c.env.GITHUB_CLIENT_ID,
+		c.env.GITHUB_CLIENT_SECRET,
+		redirectUri,
+	);
+	if (!tokenResp) {
+		console.error(JSON.stringify({ event: "github_token_exchange_failed" }));
+		return signInFailedPage(c, 502);
+	}
+
+	console.log(
+		JSON.stringify({
+			event: "github_token_exchange_ok",
+			scope: tokenResp.scope,
+			tokenType: tokenResp.token_type,
+		}),
+	);
+
+	const ghUser = await getGithubUser(tokenResp.access_token);
+	if (!ghUser) {
+		console.error(
+			JSON.stringify({
+				event: "github_user_fetch_failed",
+				scope: tokenResp.scope,
+			}),
+		);
+		return signInFailedPage(c, 502);
+	}
+
+	const user = await getUserByGithubId(c.env.DB, ghUser.id);
+	let handoff: string | null = null;
+	let conflict = false;
+	if (user?.email) {
+		handoff =
+			user.github_username !== ghUser.login
+				? await updateGithubUsernameAndCreateHandoff(
+						c.env.DB,
+						user.id,
+						ghUser.login,
+						state[2],
+					)
+				: await createAuthHandoff(c.env.DB, user.id, state[2]);
+	} else {
+		const emails = await getGithubVerifiedEmails(tokenResp.access_token);
+		if (user) {
+			const updatedUsername =
+				user.github_username !== ghUser.login ? ghUser.login : undefined;
+			if (emails?.[0]) {
+				handoff = await setUserEmailAndCreateHandoff(
+					c.env.DB,
+					user.id,
+					emails[0],
+					state[2],
+					updatedUsername,
+				);
+			} else if (updatedUsername !== undefined) {
+				handoff = await updateGithubUsernameAndCreateHandoff(
+					c.env.DB,
+					user.id,
+					updatedUsername,
+					state[2],
+				);
+			} else {
+				handoff = await createAuthHandoff(c.env.DB, user.id, state[2]);
+			}
+		} else if (emails) {
+			const resolved = await resolveGithubHandoff(
+				c.env.DB,
+				ghUser,
+				emails,
+				state[2],
+			);
+			if (resolved.status === "ok") {
+				handoff = resolved.code;
+			} else if (resolved.status === "conflict") {
+				conflict = true;
+			}
+		}
+	}
+	if (conflict) {
+		return signInFailedPage(c, 409);
+	}
+	if (!handoff) {
+		return signInFailedPage(c, 502);
+	}
+
+	return openApp(c, handoff, 302);
+});
+
+app.get("/auth/me", authMiddleware, async (c) => {
+	return c.json(userToJson(c.get("user")));
+});
+
+app.post("/auth/logout", async (c) => {
+	const token = bearerToken(c);
+	if (!token) {
+		return c.json({ error: "Missing or invalid Authorization header" }, 401);
+	}
+	const deleted = await logoutSession(c.env.DB, token);
+	if (!deleted) {
+		return c.json({ error: "Invalid or expired session" }, 401);
+	}
+	return c.json({ success: true });
+});
+
+function parseSettings(raw: string): unknown {
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return null;
+	}
+}
+
+function parseIfNoneMatch(header: string | undefined): {
+	any: boolean;
+	tags: string[];
+} {
+	if (!header) {
+		return { any: false, tags: [] };
+	}
+	const trimmed = header.trim();
+	if (trimmed === "*") {
+		return { any: true, tags: [] };
+	}
+	const tags: string[] = [];
+	for (const part of trimmed.split(",")) {
+		const token = part.trim();
+		const match = /^(?:W\/)?("[^"]*")$/.exec(token);
+		if (match) {
+			tags.push(match[1]);
+		}
+	}
+	return { any: false, tags };
+}
+
+function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
+	const parsed = parseIfNoneMatch(header);
+	if (parsed.any) {
+		return true;
+	}
+	const opaque = etag.replace(/^W\//, "");
+	return parsed.tags.includes(opaque);
+}
+
+function parseIfNoneMatchRevs(header: string | undefined): {
+	any: boolean;
+	revs: number[];
+} {
+	const parsed = parseIfNoneMatch(header);
+	if (parsed.any) {
+		return { any: true, revs: [] };
+	}
+	const revs: number[] = [];
+	for (const tag of parsed.tags) {
+		const match = /^"rev-(\d+)"$/.exec(tag);
+		if (match) {
+			const rev = Number(match[1]);
+			if (Number.isSafeInteger(rev)) {
+				revs.push(rev);
+			}
+		}
+	}
+	return { any: false, revs };
+}
+
+function checkClientAndToken(c: AppContext): string | Response {
+	if (!fromCurrentClient(c)) {
+		return c.json({ error: UPDATE_REQUIRED }, 403);
+	}
+	const token = bearerToken(c);
+	if (!token) {
+		return c.json({ error: "Missing or invalid Authorization header" }, 401);
+	}
+	return token;
+}
+
+app.get("/settings", async (c) => {
+	const token = checkClientAndToken(c);
+	if (token instanceof Response) {
+		return token;
+	}
+	const { authorized, rows } = await getSettingsBySession(c.env.DB, token);
+	if (!authorized) {
+		return c.json({ error: "Invalid or expired session" }, 401);
+	}
+	rows.sort((a, b) =>
+		a.category < b.category ? -1 : a.category > b.category ? 1 : 0,
+	);
+	let etagSource = "";
+	const settingsParts: string[] = [];
+	const timestampParts: string[] = [];
+	const revParts: string[] = [];
+	for (const row of rows) {
+		const quotedKey = JSON.stringify(row.category);
+		settingsParts.push(`${quotedKey}:${row.valid_json ? row.data : "null"}`);
+		timestampParts.push(`${quotedKey}:${row.updated_at}`);
+		revParts.push(`${quotedKey}:${row.rev}`);
+		etagSource += `${row.category}:${row.rev};`;
+	}
+	const etag = `"all-${(await sha256Hex(etagSource)).slice(0, 32)}"`;
+	if (matchesIfNoneMatch(c.req.header("If-None-Match"), etag)) {
+		c.header("ETag", etag);
+		return c.body(null, 304);
+	}
+	const payload = `{"settings":{${settingsParts.join(",")}},"timestamps":{${timestampParts.join(",")}},"revs":{${revParts.join(",")}}}`;
+	return c.body(payload, 200, {
+		"Content-Type": "application/json; charset=UTF-8",
+		ETag: etag,
+	});
+});
+
 app.put("/settings", async (c) => {
 	const token = checkClientAndToken(c);
 	if (token instanceof Response) {
@@ -821,7 +1108,8 @@ app.put("/settings", async (c) => {
 	const serialized = JSON.stringify(data);
 	const rejection = validateSettingsWrite(category, data, {
 		withinStatsBudget:
-			serialized !== undefined && serialized.length <= STATS_PART_BYTES,
+			serialized !== undefined &&
+			TEXT_ENCODER.encode(serialized).byteLength <= STATS_PART_BYTES,
 	});
 	if (rejection) {
 		return c.json({ error: rejection }, 400);
@@ -860,12 +1148,13 @@ app.get("/settings/:category", async (c) => {
 		return token;
 	}
 	const category = c.req.param("category");
-	const ifNoneMatchRev = parseRevEtag(c.req.header("If-None-Match"));
+	const inm = parseIfNoneMatchRevs(c.req.header("If-None-Match"));
 	const result = await getSettingCategoryBySession(
 		c.env.DB,
 		token,
 		category,
-		ifNoneMatchRev,
+		inm.revs.length === 1 ? inm.revs[0] : null,
+		inm.any,
 	);
 	if (result.status === "unauthorized") {
 		return c.json({ error: "Invalid or expired session" }, 401);
@@ -874,7 +1163,7 @@ app.get("/settings/:category", async (c) => {
 		return c.json({ error: "Category not found" }, 404);
 	}
 	const etag = `"rev-${result.rev}"`;
-	if (result.status === "not_modified") {
+	if (result.status === "not_modified" || inm.revs.includes(result.rev)) {
 		c.header("ETag", etag);
 		return c.body(null, 304);
 	}
@@ -934,7 +1223,10 @@ function sanitizeFileMeta(input: unknown): ShareFileMeta[] {
 		}
 		files.push({
 			name: name.slice(0, 1024),
-			size: typeof size === "number" && Number.isFinite(size) ? size : 0,
+			size:
+				typeof size === "number" && Number.isSafeInteger(size) && size >= 0
+					? size
+					: 0,
 		});
 	}
 	return files;
@@ -985,13 +1277,30 @@ app.post("/share", async (c) => {
 		return limited;
 	}
 
-	const body = await readJsonObject(c);
-	const ticket = body?.ticket;
-	if (typeof ticket !== "string" || !ticket) {
-		return c.json({ error: "ticket is required" }, 400);
+	const parsed = await readJsonObject(c, MAX_SHARE_BODY_BYTES);
+	if (!parsed.ok) {
+		return c.json(
+			{
+				error:
+					parsed.status === 413 ? "Payload too large" : "ticket is required",
+			},
+			parsed.status,
+		);
+	}
+	const body = parsed.data;
+	const ticket = body.ticket;
+	if (
+		typeof ticket !== "string" ||
+		!ticket ||
+		ticket.length > MAX_SHARE_TICKET_LENGTH
+	) {
+		return c.json(
+			{ error: !ticket ? "ticket is required" : "ticket is too long" },
+			400,
+		);
 	}
 
-	const files = sanitizeFileMeta(body?.files);
+	const files = sanitizeFileMeta(body.files);
 	const expiresAt = Math.floor(Date.now() / 1000) + SHARE_TTL_SECONDS;
 
 	const session = await createShareSession(c.env.DB, {
@@ -1046,10 +1355,7 @@ app.delete("/share/:id", async (c) => {
 app.get("/share/:id", async (c) => {
 	const id = c.req.param("id");
 
-	const wantsJson =
-		c.req.query("format") === "json" ||
-		(c.req.header("Accept") || "").includes("application/json");
-	if (wantsJson) {
+	if (wantsJsonRequest(c)) {
 		if (!fromCurrentClient(c)) {
 			return c.json({ error: UPDATE_REQUIRED }, 403);
 		}
@@ -1073,16 +1379,21 @@ app.get("/share/:id", async (c) => {
 		return c.html(
 			"<!doctype html><meta charset='utf-8'><title>Risuko</title><p style='font-family:system-ui;padding:32px'>This share link is invalid or has expired.</p>",
 			404,
+			SHARE_NOT_FOUND_HEADERS,
 		);
 	}
 
+	const locale = resolveLocale(
+		c.req.query("locale"),
+		c.req.header("Accept-Language"),
+	);
 	const html = buildShareLandingPage({
 		deviceCode: session.device_code,
 		files: parseFileMeta(session.file_meta),
 		deepLinkScheme: deepLinkScheme(c.env),
-		locale: c.req.query("locale") ?? undefined,
+		locale,
 	});
-	return c.html(html);
+	return c.html(html, 200, SHARE_PAGE_HEADERS);
 });
 
 app.all("*", (c) => {
@@ -1091,16 +1402,29 @@ app.all("*", (c) => {
 
 export default {
 	fetch: app.fetch,
-	scheduled: async (event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
-		console.log("[Risuko] scheduled cleanup started", event.cron);
-		ctx.waitUntil(
-			cleanupExpired(env.DB)
-				.then((counts) =>
-					console.log("[Risuko] scheduled cleanup removed:", counts),
-				)
-				.catch((err) => {
-					console.error("[Risuko] scheduled cleanup failed:", err);
-				}),
+	async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+		console.log(
+			JSON.stringify({
+				event: "scheduled_cleanup_started",
+				cron: controller.cron,
+			}),
 		);
+		try {
+			const counts = await cleanupExpired(env.DB);
+			console.log(
+				JSON.stringify({
+					event: "scheduled_cleanup_completed",
+					counts,
+				}),
+			);
+		} catch (err) {
+			console.error(
+				JSON.stringify({
+					event: "scheduled_cleanup_failed",
+					error: err instanceof Error ? err.message : String(err),
+				}),
+			);
+			throw err;
+		}
 	},
-};
+} satisfies ExportedHandler<Env>;

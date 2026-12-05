@@ -1,4 +1,25 @@
-import { isChineseLocale } from "./email";
+import { escapeHtml, isChineseLocale } from "./email";
+
+export const SHARE_COPY_SCRIPT =
+	'(function(){var codeEl=document.getElementById("code"),btn=document.getElementById("copy");if(!btn||!codeEl)return;var code=codeEl.textContent||"",copied=btn.getAttribute("data-copied")||"",label=btn.getAttribute("data-label")||"";btn.addEventListener("click",function(){var done=function(){btn.textContent=copied;btn.classList.add("done");setTimeout(function(){btn.textContent=label;btn.classList.remove("done")},1500)};if(navigator.clipboard){navigator.clipboard.writeText(code).then(done).catch(function(){var range=document.createRange();range.selectNodeContents(codeEl);window.getSelection().removeAllRanges();window.getSelection().addRange(range);done()})}})})();';
+
+const SHARE_COPY_SCRIPT_HASH =
+	"sha256-9xXLK8UZQxnHEJPst6g/p72bOaZEFJcu5VAGzAN5qwo=";
+
+export const SHARE_PAGE_HEADERS = {
+	"Cache-Control": "no-store",
+	"Referrer-Policy": "no-referrer",
+	"Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src '${SHARE_COPY_SCRIPT_HASH}'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
+	"X-Content-Type-Options": "nosniff",
+};
+
+export const SHARE_NOT_FOUND_HEADERS = {
+	"Cache-Control": "no-store",
+	"Referrer-Policy": "no-referrer",
+	"Content-Security-Policy":
+		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+	"X-Content-Type-Options": "nosniff",
+};
 
 export interface ShareFileMeta {
 	name: string;
@@ -54,14 +75,7 @@ const zhCopy: ShareLandingCopy = {
 	copiedLabel: "已复制",
 };
 
-function escapeHtml(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&#39;");
-}
+const SAFE_LOCALE_RE = /^[A-Za-z0-9_-]{1,16}$/;
 
 function formatBytes(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -82,7 +96,14 @@ export function buildShareLandingPage(params: {
 	deepLinkScheme: string;
 	locale?: string;
 }): string {
-	const copy = isChineseLocale(params.locale) ? zhCopy : enCopy;
+	const zh = isChineseLocale(params.locale);
+	const copy = zh ? zhCopy : enCopy;
+	const lang =
+		params.locale && SAFE_LOCALE_RE.test(params.locale)
+			? params.locale
+			: zh
+				? "zh"
+				: "en";
 	const deepLink = `${params.deepLinkScheme}://share/${encodeURIComponent(params.deviceCode)}`;
 
 	const filesMarkup =
@@ -96,7 +117,7 @@ export function buildShareLandingPage(params: {
 			: `<p class="muted">${escapeHtml(copy.noFilesYet)}</p>`;
 
 	return `<!doctype html>
-<html lang="${escapeHtml(params.locale ?? "en")}">
+<html lang="${escapeHtml(lang)}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -375,7 +396,7 @@ export function buildShareLandingPage(params: {
         </div>
 
         <div class="actions">
-          <button class="btn btn-copy" id="copy" type="button">${escapeHtml(copy.copyButton)}</button>
+          <button class="btn btn-copy" id="copy" type="button" data-copied="${escapeHtml(copy.copiedLabel)}" data-label="${escapeHtml(copy.copyButton)}">${escapeHtml(copy.copyButton)}</button>
           <a class="btn btn-open" href="${escapeHtml(deepLink)}">${escapeHtml(copy.openButton)}</a>
         </div>
         <p class="hint">${escapeHtml(copy.openHint)}</p>
@@ -392,34 +413,7 @@ export function buildShareLandingPage(params: {
       </footer>
     </main>
   </div>
-  <script>
-    (function () {
-      var code = ${JSON.stringify(params.deviceCode)};
-      var btn = document.getElementById("copy");
-      if (!btn) return;
-      var copied = ${JSON.stringify(copy.copiedLabel)};
-      var label = ${JSON.stringify(copy.copyButton)};
-      btn.addEventListener("click", function () {
-        var done = function () {
-          btn.textContent = copied;
-          btn.classList.add("done");
-          setTimeout(function () {
-            btn.textContent = label;
-            btn.classList.remove("done");
-          }, 1500);
-        };
-        if (navigator.clipboard) {
-          navigator.clipboard.writeText(code).then(done).catch(function () {
-            var range = document.createRange();
-            range.selectNodeContents(document.getElementById("code"));
-            window.getSelection().removeAllRanges();
-            window.getSelection().addRange(range);
-            done();
-          });
-        }
-      });
-    })();
-  </script>
+  <script>${SHARE_COPY_SCRIPT}</script>
 </body>
 </html>`;
 }

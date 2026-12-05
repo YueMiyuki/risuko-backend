@@ -4,9 +4,15 @@ import type { Env, Vars } from "./index";
 
 export type AppContext = Context<{ Bindings: Env; Variables: Vars }>;
 
+const MAX_BEARER_TOKEN_LENGTH = 128;
+
 export function bearerToken(c: AppContext): string | null {
 	const authHeader = c.req.header("Authorization");
-	return authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+	if (!authHeader?.startsWith("Bearer ")) {
+		return null;
+	}
+	const token = authHeader.slice(7);
+	return token && token.length <= MAX_BEARER_TOKEN_LENGTH ? token : null;
 }
 
 export const CLIENT_HEADER = "X-Risuko-Client";
