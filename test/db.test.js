@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
 	cleanupExpired,
+	createAuthHandoff,
+	createMagicLinkToken,
 	createShareSession,
 	createUser,
 	deleteSettings,
@@ -10,8 +12,13 @@ import {
 	getSettings,
 	getShareSessionById,
 	getUserBySessionToken,
+	liveMagicLink,
+	redeemAuthHandoff,
 	resolveShareSessionById,
+	revokeShareBySession,
 	SHARE_RETRY_SECONDS,
+	sameText,
+	signInUser,
 	writeSettings,
 } from "../src/db.ts";
 import { openDb } from "./d1.mjs";
@@ -281,12 +288,12 @@ test("an expired share code is refused", async () => {
 	);
 });
 
-test("a settings write is refused when it is based on an older revision", async () => {
+test("a settings write is refused when it is based on an older revision and rev stays monotonic across delete", async () => {
 	const db = shareDb();
 	const write = (data, baseRev) =>
 		writeSettings(db, "owner", "general", data, baseRev, 1_700_000_000);
 	const created = await write("{}", 0);
-	assert.equal(created, 1_700_000_000);
+	assert.ok(created >= 1_700_000_000);
 	assert.equal(await write('{"a":1}', 0), null);
 	const updated = await write('{"a":1}', created);
 	assert.equal(updated, created + 1);
@@ -296,5 +303,120 @@ test("a settings write is refused when it is based on an older revision", async 
 	assert.deepEqual([row.data, row.rev], ['{"a":1}', updated]);
 
 	await deleteSettings(db, "owner", "general");
-	assert.equal(await write('{"a":3}', updated), 1_700_000_000);
+	const recreated = await write('{"a":3}', updated);
+	assert.ok(recreated > updated);
+	assert.notEqual(recreated, created);
+});
+
+test("revokeShareBySession revokes by id or device code for owner only and forbids null-owner shares", async () => {
+	const db = shareDb();
+	const ownerSignIn = await signInUser(db, "owner", `${"c1".repeat(21)}a`);
+	const peerSignIn = await signInUser(db, "peer", `${"c2".repeat(21)}b`);
+
+	const byCode = await createShareSession(db, {
+		ticket: "t1",
+		userId: "owner",
+		expiresAt: hour(),
+	});
+	const byId = await createShareSession(db, {
+		ticket: "t2",
+		userId: "owner",
+		expiresAt: hour(),
+	});
+	const unowned = await createShareSession(db, {
+		ticket: "t3",
+		userId: null,
+		expiresAt: hour(),
+	});
+
+	assert.equal(
+		await revokeShareBySession(db, "invalid-token", byCode.device_code),
+		"unauthorized",
+	);
+	assert.equal(
+		await revokeShareBySession(db, peerSignIn.token, byCode.device_code),
+		"forbidden",
+	);
+	assert.equal(
+		await revokeShareBySession(db, peerSignIn.token, byId.id),
+		"forbidden",
+	);
+	assert.equal(
+		await revokeShareBySession(db, ownerSignIn.token, unowned.id),
+		"forbidden",
+	);
+	assert.equal(
+		await revokeShareBySession(db, ownerSignIn.token, unowned.device_code),
+		"forbidden",
+	);
+	assert.ok(await getShareSessionById(db, byCode.device_code));
+	assert.ok(await getShareSessionById(db, unowned.id));
+
+	assert.equal(
+		await revokeShareBySession(
+			db,
+			ownerSignIn.token,
+			byCode.device_code.toLowerCase(),
+		),
+		"ok",
+	);
+	assert.equal(await getShareSessionById(db, byCode.device_code), null);
+
+	assert.equal(
+		await revokeShareBySession(db, ownerSignIn.token, byId.id),
+		"ok",
+	);
+	assert.equal(await getShareSessionById(db, byId.id), null);
+});
+
+test("session, magic-link, and handoff tokens are hashed at rest with legacy fallback and no pass-the-hash", async () => {
+	const db = shareDb();
+	const challenge = "a".repeat(43);
+
+	const signedIn = await signInUser(db, "owner", challenge);
+	const storedSession = db.sqlite
+		.prepare("SELECT token FROM sessions WHERE user_id = 'owner'")
+		.get().token;
+	assert.match(storedSession, /^sha256:[0-9a-f]{64}$/);
+	assert.notEqual(storedSession, signedIn.token);
+	assert.equal((await getUserBySessionToken(db, signedIn.token))?.id, "owner");
+	assert.equal(await getUserBySessionToken(db, storedSession), null);
+
+	const legacyToken = "b".repeat(64);
+	db.sqlite
+		.prepare(
+			"INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, 'peer', ?, 1)",
+		)
+		.run(legacyToken, hour());
+	assert.equal((await getUserBySessionToken(db, legacyToken))?.id, "peer");
+
+	const issued = await createMagicLinkToken(db, {
+		email: "owner@example.com",
+		code: "123456",
+		expiresAt: hour(),
+		challenge,
+	});
+	const storedMagic = db.sqlite
+		.prepare("SELECT magic_token FROM magic_link_tokens WHERE id = ?")
+		.get(issued.id).magic_token;
+	assert.match(storedMagic, /^sha256:[0-9a-f]{64}$/);
+	assert.notEqual(storedMagic, issued.magicToken);
+	assert.ok(await liveMagicLink(db, issued.magicToken));
+	assert.equal(await liveMagicLink(db, storedMagic), null);
+
+	const handoff = await createAuthHandoff(db, "owner", challenge);
+	const storedHandoff = db.sqlite
+		.prepare("SELECT code FROM auth_handoffs WHERE user_id = 'owner'")
+		.get().code;
+	assert.match(storedHandoff, /^sha256:[0-9a-f]{64}$/);
+	assert.notEqual(storedHandoff, handoff);
+	assert.equal(await redeemAuthHandoff(db, storedHandoff, challenge), null);
+	assert.equal(await redeemAuthHandoff(db, handoff, challenge), "owner");
+});
+
+test("sameText compares strings in constant time", async () => {
+	assert.equal(await sameText("123456", "123456"), true);
+	assert.equal(await sameText("123456", "123457"), false);
+	assert.equal(await sameText("short", "much-longer"), false);
+	assert.equal(await sameText("", ""), true);
 });

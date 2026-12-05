@@ -4,6 +4,9 @@ const USER_COLUMNS = "id, email, github_id, github_username, created_at";
 const USER_COLUMNS_WITH_ALIAS =
 	"u.id, u.email, u.github_id, u.github_username, u.created_at";
 
+const TEXT_ENCODER = new TextEncoder();
+const TOKEN_HASH_PREFIX = "sha256:";
+
 export const OTP_MAX_ATTEMPTS = 5;
 export const LOGIN_CODES_PER_HOUR = 6;
 export const LOGIN_EMAILS_PER_HOUR = 20;
@@ -65,6 +68,27 @@ function generateRandomHexToken(byteLength: number): string {
 		token += byte.toString(16).padStart(2, "0");
 	}
 	return token;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+	const digest = new Uint8Array(
+		await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(value)),
+	);
+	let hex = "";
+	for (const byte of digest) {
+		hex += byte.toString(16).padStart(2, "0");
+	}
+	return hex;
+}
+
+export async function hashToken(token: string): Promise<string> {
+	return `${TOKEN_HASH_PREFIX}${await sha256Hex(token)}`;
+}
+
+async function tokenLookupPair(token: string): Promise<[string, string]> {
+	const hashed = await hashToken(token);
+	const legacy = token.startsWith(TOKEN_HASH_PREFIX) ? "" : token;
+	return [hashed, legacy];
 }
 
 export function generateId(): string {
@@ -132,11 +156,17 @@ export async function createMagicLinkToken(
 ): Promise<IssuedLoginEmail | null> {
 	const id = generateId();
 	const magicToken = generateToken();
+	const magicTokenHash = await hashToken(magicToken);
 	const email = params.email.toLowerCase();
 	const requester = params.requester ?? null;
 	const now = unixNowSeconds();
 	const since = now - LOGIN_EMAIL_WINDOW_SECONDS;
-	const serviceBudget = params.serviceBudget ?? LOGIN_EMAILS_SERVICE_PER_HOUR;
+	const serviceBudget =
+		typeof params.serviceBudget === "number" &&
+		Number.isSafeInteger(params.serviceBudget) &&
+		params.serviceBudget > 0
+			? params.serviceBudget
+			: LOGIN_EMAILS_SERVICE_PER_HOUR;
 	const row = await db
 		.prepare(
 			`WITH sent AS MATERIALIZED (
@@ -186,7 +216,7 @@ export async function createMagicLinkToken(
 			params.code,
 			LOGIN_CODES_PER_HOUR,
 			OTP_MAX_ATTEMPTS,
-			magicToken,
+			magicTokenHash,
 			params.challenge,
 			requester,
 			params.expiresAt,
@@ -221,10 +251,19 @@ export async function releaseMagicLinkToken(
 	]);
 }
 
-export function sameText(a: string, b: string): boolean {
-	let diff = a.length ^ b.length;
-	for (let i = 0; i < a.length; i += 1) {
-		diff |= a.charCodeAt(i) ^ b.charCodeAt(i % (b.length || 1));
+export async function sameText(a: string, b: string): Promise<boolean> {
+	const [hashA, hashB] = await Promise.all([
+		crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(a)),
+		crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(b)),
+	]);
+	if (typeof crypto.subtle.timingSafeEqual === "function") {
+		return crypto.subtle.timingSafeEqual(hashA, hashB);
+	}
+	const viewA = new Uint8Array(hashA);
+	const viewB = new Uint8Array(hashB);
+	let diff = 0;
+	for (let i = 0; i < viewA.length; i += 1) {
+		diff |= viewA[i] ^ viewB[i];
 	}
 	return diff === 0;
 }
@@ -247,7 +286,7 @@ export async function consumeLoginCodeAndSignIn(
 		.all<{ id: string; code: string }>();
 	let matched: string | null = null;
 	for (const candidate of results) {
-		if (sameText(candidate.code, code)) {
+		if (await sameText(candidate.code, code)) {
 			matched = candidate.id;
 		}
 	}
@@ -255,6 +294,7 @@ export async function consumeLoginCodeAndSignIn(
 		return null;
 	}
 	const token = generateToken();
+	const tokenHash = await hashToken(token);
 	const now = unixNowSeconds();
 	const batchResults = await db.batch<UserRow>([
 		db
@@ -272,7 +312,7 @@ export async function consumeLoginCodeAndSignIn(
 				 WHERE email = ?
 				   AND EXISTS (SELECT 1 FROM magic_link_tokens WHERE id = ? AND used = 0)`,
 			)
-			.bind(token, now + SESSION_TTL_SECONDS, now, normalized, matched),
+			.bind(tokenHash, now + SESSION_TTL_SECONDS, now, normalized, matched),
 		db
 			.prepare(
 				"UPDATE magic_link_tokens SET used = 1 WHERE id = ? AND used = 0",
@@ -284,14 +324,14 @@ export async function consumeLoginCodeAndSignIn(
 				 WHERE challenge = ? AND used = 0
 				   AND EXISTS (SELECT 1 FROM sessions WHERE token = ?)`,
 			)
-			.bind(challenge, token),
+			.bind(challenge, tokenHash),
 		db
 			.prepare(
 				`DELETE FROM auth_handoffs
 				 WHERE challenge = ?
 				   AND EXISTS (SELECT 1 FROM sessions WHERE token = ?)`,
 			)
-			.bind(challenge, token),
+			.bind(challenge, tokenHash),
 		db
 			.prepare(
 				`SELECT ${USER_COLUMNS_WITH_ALIAS}
@@ -300,7 +340,7 @@ export async function consumeLoginCodeAndSignIn(
 				 WHERE s.token = ?
 				 LIMIT 1`,
 			)
-			.bind(token),
+			.bind(tokenHash),
 	]);
 	const user = batchResults.at(-1)?.results?.[0];
 	return user ? { token, user } : null;
@@ -310,7 +350,9 @@ export async function createMagicLinkHandoff(
 	db: D1Database,
 	magicToken: string,
 ): Promise<string | null> {
+	const [magicHash, magicLegacy] = await tokenLookupPair(magicToken);
 	const code = generateToken();
+	const codeHash = await hashToken(code);
 	const now = unixNowSeconds();
 	const results = await db.batch<{ code: string }>([
 		db
@@ -318,23 +360,29 @@ export async function createMagicLinkHandoff(
 				`INSERT INTO users (id, email, created_at)
 				 SELECT ?, email, ?
 				 FROM magic_link_tokens
-				 WHERE magic_token = ? AND used = 0 AND expires_at > ? AND challenge IS NOT NULL
+				 WHERE magic_token IN (?, ?) AND used = 0 AND expires_at > ? AND challenge IS NOT NULL
 				 ON CONFLICT(email) DO NOTHING`,
 			)
-			.bind(generateId(), now, magicToken, now),
+			.bind(generateId(), now, magicHash, magicLegacy, now),
 		db
 			.prepare(
 				`INSERT INTO auth_handoffs (code, challenge, user_id, expires_at)
 				 SELECT ?, m.challenge, u.id, ?
 				 FROM magic_link_tokens AS m
 				 INNER JOIN users AS u ON u.email = m.email
-				 WHERE m.magic_token = ? AND m.used = 0 AND m.expires_at > ? AND m.challenge IS NOT NULL
+				 WHERE m.magic_token IN (?, ?) AND m.used = 0 AND m.expires_at > ? AND m.challenge IS NOT NULL
 				 LIMIT 1
 				 RETURNING code`,
 			)
-			.bind(code, now + AUTH_HANDOFF_TTL_SECONDS, magicToken, now),
+			.bind(
+				codeHash,
+				now + AUTH_HANDOFF_TTL_SECONDS,
+				magicHash,
+				magicLegacy,
+				now,
+			),
 	]);
-	return results[1]?.results?.[0]?.code ?? null;
+	return results[1]?.results?.[0] ? code : null;
 }
 
 export async function exchangeAuthHandoff(
@@ -342,7 +390,9 @@ export async function exchangeAuthHandoff(
 	code: string,
 	challenge: string,
 ): Promise<SignedIn | null> {
+	const [codeHash, codeLegacy] = await tokenLookupPair(code);
 	const token = generateToken();
+	const tokenHash = await hashToken(token);
 	const now = unixNowSeconds();
 	const results = await db.batch<UserRow>([
 		db
@@ -350,24 +400,32 @@ export async function exchangeAuthHandoff(
 				`INSERT INTO sessions (token, user_id, expires_at, created_at)
 				 SELECT ?, user_id, ?, ?
 				 FROM auth_handoffs
-				 WHERE code = ? AND challenge = ? AND expires_at > ?
+				 WHERE code IN (?, ?) AND challenge = ? AND expires_at > ?
 				 LIMIT 1`,
 			)
-			.bind(token, now + SESSION_TTL_SECONDS, now, code, challenge, now),
+			.bind(
+				tokenHash,
+				now + SESSION_TTL_SECONDS,
+				now,
+				codeHash,
+				codeLegacy,
+				challenge,
+				now,
+			),
 		db
 			.prepare(
 				`UPDATE magic_link_tokens SET used = 1
 				 WHERE challenge = ? AND used = 0
 				   AND EXISTS (SELECT 1 FROM sessions WHERE token = ?)`,
 			)
-			.bind(challenge, token),
+			.bind(challenge, tokenHash),
 		db
 			.prepare(
 				`DELETE FROM auth_handoffs
 				 WHERE challenge = ?
 				   AND EXISTS (SELECT 1 FROM sessions WHERE token = ?)`,
 			)
-			.bind(challenge, token),
+			.bind(challenge, tokenHash),
 		db
 			.prepare(
 				`SELECT ${USER_COLUMNS_WITH_ALIAS}
@@ -376,7 +434,7 @@ export async function exchangeAuthHandoff(
 				 WHERE s.token = ?
 				 LIMIT 1`,
 			)
-			.bind(token),
+			.bind(tokenHash),
 	]);
 	const user = results.at(-1)?.results?.[0];
 	return user ? { token, user } : null;
@@ -399,7 +457,7 @@ export async function consumeLoginCode(
 		.all<{ id: string; code: string }>();
 	let matched: string | null = null;
 	for (const candidate of results) {
-		if (sameText(candidate.code, code)) {
+		if (await sameText(candidate.code, code)) {
 			matched = candidate.id;
 		}
 	}
@@ -425,14 +483,15 @@ export async function liveMagicLink(
 	db: D1Database,
 	magicToken: string,
 ): Promise<LiveMagicLink | null> {
+	const [magicHash, magicLegacy] = await tokenLookupPair(magicToken);
 	const row = await db
 		.prepare(
 			`SELECT email, challenge, (code != '' AND attempts < ?) AS typable
 			 FROM magic_link_tokens
-			 WHERE magic_token = ? AND used = 0 AND expires_at > ? AND challenge IS NOT NULL
+			 WHERE magic_token IN (?, ?) AND used = 0 AND expires_at > ? AND challenge IS NOT NULL
 			 LIMIT 1`,
 		)
-		.bind(OTP_MAX_ATTEMPTS, magicToken, unixNowSeconds())
+		.bind(OTP_MAX_ATTEMPTS, magicHash, magicLegacy, unixNowSeconds())
 		.first<{ email: string; challenge: string; typable: number }>();
 	return row
 		? { email: row.email, challenge: row.challenge, hasCode: !!row.typable }
@@ -453,11 +512,17 @@ export async function createAuthHandoff(
 	challenge: string,
 ): Promise<string> {
 	const code = generateToken();
+	const codeHash = await hashToken(code);
 	await db
 		.prepare(
 			"INSERT INTO auth_handoffs (code, challenge, user_id, expires_at) VALUES (?, ?, ?, ?)",
 		)
-		.bind(code, challenge, userId, unixNowSeconds() + AUTH_HANDOFF_TTL_SECONDS)
+		.bind(
+			codeHash,
+			challenge,
+			userId,
+			unixNowSeconds() + AUTH_HANDOFF_TTL_SECONDS,
+		)
 		.run();
 	return code;
 }
@@ -468,6 +533,7 @@ export async function createEmailHandoff(
 	challenge: string,
 ): Promise<string> {
 	const code = generateToken();
+	const codeHash = await hashToken(code);
 	const now = unixNowSeconds();
 	const normalized = email.toLowerCase();
 	await db.batch([
@@ -476,7 +542,7 @@ export async function createEmailHandoff(
 			.prepare(
 				"INSERT INTO auth_handoffs (code, challenge, user_id, expires_at) SELECT ?, ?, id, ? FROM users WHERE email = ?",
 			)
-			.bind(code, challenge, now + AUTH_HANDOFF_TTL_SECONDS, normalized),
+			.bind(codeHash, challenge, now + AUTH_HANDOFF_TTL_SECONDS, normalized),
 	]);
 	return code;
 }
@@ -486,11 +552,12 @@ export async function redeemAuthHandoff(
 	code: string,
 	challenge: string,
 ): Promise<string | null> {
+	const [codeHash, codeLegacy] = await tokenLookupPair(code);
 	const row = await db
 		.prepare(
-			"DELETE FROM auth_handoffs WHERE code = ? AND challenge = ? AND expires_at > ? RETURNING user_id",
+			"DELETE FROM auth_handoffs WHERE code IN (?, ?) AND challenge = ? AND expires_at > ? RETURNING user_id",
 		)
-		.bind(code, challenge, unixNowSeconds())
+		.bind(codeHash, codeLegacy, challenge, unixNowSeconds())
 		.first<{ user_id: string }>();
 	return row?.user_id ?? null;
 }
@@ -507,6 +574,7 @@ async function openSession(
 	value: string,
 ): Promise<SignedIn | null> {
 	const token = generateToken();
+	const tokenHash = await hashToken(token);
 	const now = unixNowSeconds();
 	const results = await db.batch<UserRow>([
 		...(column === "email" ? [upsertUserByEmail(db, value, now)] : []),
@@ -521,7 +589,7 @@ async function openSession(
 				`INSERT INTO sessions (token, user_id, expires_at, created_at)
 				 SELECT ?, id, ?, ? FROM users WHERE ${column} = ?`,
 			)
-			.bind(token, now + SESSION_TTL_SECONDS, now, value),
+			.bind(tokenHash, now + SESSION_TTL_SECONDS, now, value),
 		db
 			.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE ${column} = ?`)
 			.bind(value),
@@ -691,6 +759,7 @@ export async function resolveShareBySession(
 	| { status: "not_found" }
 	| { status: "ok"; session: ShareSessionRow }
 > {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const now = unixNowSeconds();
 	const lookup = shareLookupKey(id);
 	const retrySince = now - SHARE_RETRY_SECONDS;
@@ -698,33 +767,44 @@ export async function resolveShareBySession(
 	const results = await db.batch<ShareSessionRow | { user_id: string }>([
 		db
 			.prepare(
-				"SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1",
+				"SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1",
 			)
-			.bind(token, now),
+			.bind(tokenHash, tokenLegacy, now),
 		db
 			.prepare(
 				`UPDATE share_sessions
 				 SET resolved_at = COALESCE(resolved_at, ?)
 				 WHERE ${lookup.column} = ? AND expires_at > ?
 				   AND (resolved_at IS NULL OR resolved_at > ?)
-				   AND EXISTS (SELECT 1 FROM sessions WHERE token = ? AND expires_at > ?)
+				   AND EXISTS (SELECT 1 FROM sessions WHERE token IN (?, ?) AND expires_at > ?)
 				   AND (
 				     user_id IS NULL
-				     OR user_id != (SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1)
+				     OR user_id != (SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1)
 				   )
 				 RETURNING ${SHARE_SESSION_COLUMNS}`,
 			)
-			.bind(now, lookup.value, now, retrySince, token, now, token, now),
+			.bind(
+				now,
+				lookup.value,
+				now,
+				retrySince,
+				tokenHash,
+				tokenLegacy,
+				now,
+				tokenHash,
+				tokenLegacy,
+				now,
+			),
 		db
 			.prepare(
 				`SELECT ${SHARE_SESSION_COLUMNS}
 				 FROM share_sessions
 				 WHERE ${lookup.column} = ? AND expires_at > ?
 				   AND (resolved_at IS NULL OR resolved_at > ?)
-				   AND user_id = (SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1)
+				   AND user_id = (SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1)
 				 LIMIT 1`,
 			)
-			.bind(lookup.value, now, retrySince, token, now),
+			.bind(lookup.value, now, retrySince, tokenHash, tokenLegacy, now),
 	]);
 	if (!results[0]?.results?.[0]) {
 		return { status: "unauthorized" };
@@ -740,6 +820,7 @@ export async function revokeShareBySession(
 	token: string,
 	id: string,
 ): Promise<"unauthorized" | "forbidden" | "ok"> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const now = unixNowSeconds();
 	const lookup = shareLookupKey(id);
 	const retrySince = now - SHARE_RETRY_SECONDS;
@@ -747,9 +828,9 @@ export async function revokeShareBySession(
 	const results = await db.batch<{ user_id: string | null }>([
 		db
 			.prepare(
-				"SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1",
+				"SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1",
 			)
-			.bind(token, now),
+			.bind(tokenHash, tokenLegacy, now),
 		db
 			.prepare(
 				`SELECT user_id FROM share_sessions
@@ -761,24 +842,17 @@ export async function revokeShareBySession(
 		db
 			.prepare(
 				`DELETE FROM share_sessions
-				 WHERE id = ?
-				   AND EXISTS (SELECT 1 FROM sessions WHERE token = ? AND expires_at > ?)
-				   AND NOT EXISTS (
-				     SELECT 1 FROM share_sessions
-				     WHERE ${lookup.column} = ? AND expires_at > ?
-				       AND (resolved_at IS NULL OR resolved_at > ?)
-				       AND user_id IS NOT NULL
-				       AND user_id != (SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1)
-				   )`,
+				 WHERE ${lookup.column} = ?
+				   AND user_id = (SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1)`,
 			)
-			.bind(id, token, now, lookup.value, now, retrySince, token, now),
+			.bind(lookup.value, tokenHash, tokenLegacy, now),
 	]);
 	const sessionRow = results[0]?.results?.[0];
 	if (!sessionRow?.user_id) {
 		return "unauthorized";
 	}
-	const shareOwner = results[1]?.results?.[0]?.user_id;
-	if (shareOwner && shareOwner !== sessionRow.user_id) {
+	const shareRow = results[1]?.results?.[0];
+	if (shareRow && shareRow.user_id !== sessionRow.user_id) {
 		return "forbidden";
 	}
 	return "ok";
@@ -828,15 +902,16 @@ export async function getUserBySessionToken(
 	db: D1Database,
 	token: string,
 ): Promise<UserRow | null> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const result = await db
 		.prepare(
 			`SELECT ${USER_COLUMNS_WITH_ALIAS}
 			 FROM sessions AS s
 			 INNER JOIN users AS u ON u.id = s.user_id
-			 WHERE s.token = ? AND s.expires_at > ?
+			 WHERE s.token IN (?, ?) AND s.expires_at > ?
 			 LIMIT 1`,
 		)
-		.bind(token, unixNowSeconds())
+		.bind(tokenHash, tokenLegacy, unixNowSeconds())
 		.first<UserRow>();
 	return result ?? null;
 }
@@ -898,7 +973,11 @@ export async function deleteSession(
 	db: D1Database,
 	token: string,
 ): Promise<void> {
-	await db.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
+	await db
+		.prepare("DELETE FROM sessions WHERE token IN (?, ?)")
+		.bind(tokenHash, tokenLegacy)
+		.run();
 }
 
 export async function getSettings(
@@ -921,6 +1000,10 @@ export async function getSettings(
 	return result.results ?? [];
 }
 
+function nextInitialRev(updatedAt: number, baseRev: number): number {
+	return Math.max(Date.now(), updatedAt, baseRev + 1);
+}
+
 export async function writeSettings(
 	db: D1Database,
 	userId: string,
@@ -929,15 +1012,20 @@ export async function writeSettings(
 	baseRev: number,
 	updatedAt: number,
 ): Promise<number | null> {
+	const initialRev = nextInitialRev(updatedAt, baseRev);
 	const row = await db
 		.prepare(
-			`INSERT INTO settings (user_id, category, data, updated_at, rev) VALUES (?, ?, ?, ?, ?)
+			`INSERT INTO settings (user_id, category, data, updated_at, rev)
+			 VALUES (
+			   ?, ?, ?, ?,
+			   MAX(?, COALESCE((SELECT MAX(rev) FROM settings WHERE user_id = ?), 0) + 1)
+			 )
 			 ON CONFLICT(user_id, category) DO UPDATE
 			   SET data = excluded.data, updated_at = excluded.updated_at, rev = settings.rev + 1
 			   WHERE settings.rev = ?
 			 RETURNING rev`,
 		)
-		.bind(userId, category, data, updatedAt, updatedAt, baseRev)
+		.bind(userId, category, data, updatedAt, initialRev, userId, baseRev)
 		.first<{ rev: number }>();
 	return row?.rev ?? null;
 }
@@ -966,9 +1054,10 @@ export async function linkGithubAndCreateHandoff(
 	githubId: number,
 	githubUsername: string,
 	challenge: string,
-): Promise<string> {
+): Promise<string | null> {
 	const code = generateToken();
-	await db.batch([
+	const codeHash = await hashToken(code);
+	const results = await db.batch<{ code: string }>([
 		db
 			.prepare(
 				"UPDATE OR IGNORE users SET github_id = ?, github_username = ? WHERE id = ? AND github_id IS NULL",
@@ -976,10 +1065,41 @@ export async function linkGithubAndCreateHandoff(
 			.bind(githubId, githubUsername, userId),
 		db
 			.prepare(
+				`INSERT INTO auth_handoffs (code, challenge, user_id, expires_at)
+				 SELECT ?, ?, id, ?
+				 FROM users
+				 WHERE id = ? AND github_id = ?
+				 RETURNING code`,
+			)
+			.bind(
+				codeHash,
+				challenge,
+				unixNowSeconds() + AUTH_HANDOFF_TTL_SECONDS,
+				userId,
+				githubId,
+			),
+	]);
+	return results[1]?.results?.[0] ? code : null;
+}
+
+export async function updateGithubUsernameAndCreateHandoff(
+	db: D1Database,
+	userId: string,
+	githubUsername: string,
+	challenge: string,
+): Promise<string> {
+	const code = generateToken();
+	const codeHash = await hashToken(code);
+	await db.batch([
+		db
+			.prepare("UPDATE users SET github_username = ? WHERE id = ?")
+			.bind(githubUsername, userId),
+		db
+			.prepare(
 				"INSERT INTO auth_handoffs (code, challenge, user_id, expires_at) VALUES (?, ?, ?, ?)",
 			)
 			.bind(
-				code,
+				codeHash,
 				challenge,
 				userId,
 				unixNowSeconds() + AUTH_HANDOFF_TTL_SECONDS,
@@ -993,10 +1113,19 @@ export async function setUserEmailAndCreateHandoff(
 	userId: string,
 	email: string,
 	challenge: string,
+	githubUsername?: string,
 ): Promise<string> {
 	const code = generateToken();
+	const codeHash = await hashToken(code);
 	const normalized = email.toLowerCase();
 	await db.batch([
+		...(githubUsername !== undefined
+			? [
+					db
+						.prepare("UPDATE users SET github_username = ? WHERE id = ?")
+						.bind(githubUsername, userId),
+				]
+			: []),
 		db
 			.prepare(
 				`UPDATE OR IGNORE users SET email = ?
@@ -1009,7 +1138,7 @@ export async function setUserEmailAndCreateHandoff(
 				"INSERT INTO auth_handoffs (code, challenge, user_id, expires_at) VALUES (?, ?, ?, ?)",
 			)
 			.bind(
-				code,
+				codeHash,
 				challenge,
 				userId,
 				unixNowSeconds() + AUTH_HANDOFF_TTL_SECONDS,
@@ -1022,11 +1151,12 @@ export async function getSessionUserId(
 	db: D1Database,
 	token: string,
 ): Promise<string | null> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const row = await db
 		.prepare(
-			"SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1",
+			"SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1",
 		)
-		.bind(token, unixNowSeconds())
+		.bind(tokenHash, tokenLegacy, unixNowSeconds())
 		.first<{ user_id: string }>();
 	return row?.user_id ?? null;
 }
@@ -1035,11 +1165,12 @@ export async function logoutSession(
 	db: D1Database,
 	token: string,
 ): Promise<boolean> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const row = await db
 		.prepare(
-			"DELETE FROM sessions WHERE token = ? AND expires_at > ? RETURNING token",
+			"DELETE FROM sessions WHERE token IN (?, ?) AND expires_at > ? RETURNING token",
 		)
-		.bind(token, unixNowSeconds())
+		.bind(tokenHash, tokenLegacy, unixNowSeconds())
 		.first<{ token: string }>();
 	return !!row;
 }
@@ -1061,14 +1192,15 @@ export async function getSettingsBySession(
 	db: D1Database,
 	token: string,
 ): Promise<SessionSettingsResult> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const { results } = await db
 		.prepare(
 			`SELECT s.user_id, st.category, st.data, json_valid(st.data) AS valid_json, st.updated_at, st.rev
 			 FROM sessions AS s
 			 LEFT JOIN settings AS st ON st.user_id = s.user_id
-			 WHERE s.token = ? AND s.expires_at > ?`,
+			 WHERE s.token IN (?, ?) AND s.expires_at > ?`,
 		)
-		.bind(token, unixNowSeconds())
+		.bind(tokenHash, tokenLegacy, unixNowSeconds())
 		.all<{
 			user_id: string;
 			category: string | null;
@@ -1117,21 +1249,33 @@ export async function getSettingCategoryBySession(
 	token: string,
 	category: string,
 	ifNoneMatchRev: number | null = null,
+	matchAny = false,
 ): Promise<SessionCategorySettingResult> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
+	const matchAnyFlag = matchAny ? 1 : 0;
 	const row = await db
 		.prepare(
 			`SELECT s.user_id,
 			        st.category,
-			        CASE WHEN st.rev = ? THEN NULL ELSE st.data END AS data,
-			        CASE WHEN st.rev = ? THEN 1 ELSE json_valid(st.data) END AS valid_json,
+			        CASE WHEN ? = 1 OR st.rev = ? THEN NULL ELSE st.data END AS data,
+			        CASE WHEN ? = 1 OR st.rev = ? THEN 1 ELSE json_valid(st.data) END AS valid_json,
 			        st.updated_at,
 			        st.rev
 			 FROM sessions AS s
 			 LEFT JOIN settings AS st ON st.user_id = s.user_id AND st.category = ?
-			 WHERE s.token = ? AND s.expires_at > ?
+			 WHERE s.token IN (?, ?) AND s.expires_at > ?
 			 LIMIT 1`,
 		)
-		.bind(ifNoneMatchRev, ifNoneMatchRev, category, token, unixNowSeconds())
+		.bind(
+			matchAnyFlag,
+			ifNoneMatchRev,
+			matchAnyFlag,
+			ifNoneMatchRev,
+			category,
+			tokenHash,
+			tokenLegacy,
+			unixNowSeconds(),
+		)
 		.first<{
 			user_id: string;
 			category: string | null;
@@ -1148,8 +1292,7 @@ export async function getSettingCategoryBySession(
 	}
 	if (
 		row.data === null &&
-		ifNoneMatchRev !== null &&
-		row.rev === ifNoneMatchRev
+		(matchAny || (ifNoneMatchRev !== null && row.rev === ifNoneMatchRev))
 	) {
 		return { status: "not_modified", rev: row.rev, updated_at: row.updated_at };
 	}
@@ -1175,25 +1318,39 @@ export async function writeSettingsBySession(
 	baseRev: number,
 	updatedAt: number,
 ): Promise<SessionWriteSettingsResult> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const now = unixNowSeconds();
+	const initialRev = nextInitialRev(updatedAt, baseRev);
 	const results = await db.batch<{ user_id?: string; rev?: number }>([
 		db
 			.prepare(
-				"SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1",
+				"SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1",
 			)
-			.bind(token, now),
+			.bind(tokenHash, tokenLegacy, now),
 		db
 			.prepare(
 				`INSERT INTO settings (user_id, category, data, updated_at, rev)
-				 SELECT user_id, ?, ?, ?, ?
-				 FROM sessions
-				 WHERE token = ? AND expires_at > ?
+				 SELECT
+				   s.user_id, ?, ?, ?,
+				   MAX(?, COALESCE((SELECT MAX(rev) FROM settings WHERE user_id = s.user_id), 0) + 1)
+				 FROM sessions AS s
+				 WHERE s.token IN (?, ?) AND s.expires_at > ?
+				 LIMIT 1
 				 ON CONFLICT(user_id, category) DO UPDATE
 				   SET data = excluded.data, updated_at = excluded.updated_at, rev = settings.rev + 1
 				   WHERE settings.rev = ?
 				 RETURNING rev`,
 			)
-			.bind(category, data, updatedAt, updatedAt, token, now, baseRev),
+			.bind(
+				category,
+				data,
+				updatedAt,
+				initialRev,
+				tokenHash,
+				tokenLegacy,
+				now,
+				baseRev,
+			),
 	]);
 	const userId = results[0]?.results?.[0]?.user_id;
 	if (!userId) {
@@ -1211,27 +1368,28 @@ export async function deleteSettingsBySession(
 	token: string,
 	category?: string,
 ): Promise<boolean> {
+	const [tokenHash, tokenLegacy] = await tokenLookupPair(token);
 	const now = unixNowSeconds();
 	const deleteStmt = category
 		? db
 				.prepare(
 					`DELETE FROM settings
-					 WHERE user_id = (SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1)
+					 WHERE user_id = (SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1)
 					   AND category = ?`,
 				)
-				.bind(token, now, category)
+				.bind(tokenHash, tokenLegacy, now, category)
 		: db
 				.prepare(
 					`DELETE FROM settings
-					 WHERE user_id = (SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1)`,
+					 WHERE user_id = (SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1)`,
 				)
-				.bind(token, now);
+				.bind(tokenHash, tokenLegacy, now);
 	const results = await db.batch<{ user_id: string }>([
 		db
 			.prepare(
-				"SELECT user_id FROM sessions WHERE token = ? AND expires_at > ? LIMIT 1",
+				"SELECT user_id FROM sessions WHERE token IN (?, ?) AND expires_at > ? LIMIT 1",
 			)
-			.bind(token, now),
+			.bind(tokenHash, tokenLegacy, now),
 		deleteStmt,
 	]);
 	return !!results[0]?.results?.[0];
