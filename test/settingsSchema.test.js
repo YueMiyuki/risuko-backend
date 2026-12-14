@@ -121,6 +121,21 @@ test("accepts an empty data object", () => {
 	assert.equal(validateSettingsWrite("appearance", {}), null);
 });
 
+test("appearance accepts refresh-in-background boolean and rejects invalid types", () => {
+	assert.equal(
+		validateSettingsWrite("appearance", { "refresh-in-background": true }),
+		null,
+	);
+	assert.equal(
+		validateSettingsWrite("appearance", { "refresh-in-background": false }),
+		null,
+	);
+	assert.match(
+		validateSettingsWrite("appearance", { "refresh-in-background": "yes" }),
+		/invalid value type/,
+	);
+});
+
 test("rejects an unknown category", () => {
 	assert.match(validateSettingsWrite("warez-stash", {}), /unknown/);
 });

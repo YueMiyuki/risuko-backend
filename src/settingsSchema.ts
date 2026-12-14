@@ -278,6 +278,7 @@ export const SETTINGS_SCHEMA: Record<string, Record<string, Validator>> = {
 		"show-progress-bar": bool,
 		"task-list-style": str(16),
 		"sidebar-collapsed": bool,
+		"refresh-in-background": bool,
 	},
 	language: {
 		locale: str(16),
